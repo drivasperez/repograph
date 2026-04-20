@@ -21,6 +21,8 @@ type RootSchemaQuery {
     Head: Revision!
     Revision(sha: String!): Revision
     Branch(name: String!): Revision
+    RevisionsOnBranch(name: String!, firstParentOnly: Boolean): [Revision!]!
+    RevisionsInRange(from: String, to: String!, firstParentOnly: Boolean): [Revision!]!
     Root: Directory!
     Files: [File!]!
 }
@@ -38,6 +40,14 @@ type Revision {
     root: Directory!
     file(path: String!): File
     files: [File!]!
+
+    parents: [Revision!]!
+    firstParent: Revision
+    changes: [FileChange!]!
+    addedFiles: [File!]!
+    modifiedFiles: [File!]!
+    removedFiles: [FileChange!]!
+    renames: [FileChange!]!
 }
 
 type Directory {
@@ -72,6 +82,24 @@ type File {
     enumDecls: [EnumDecl!]!
     imports: [Import!]!
     exports: [Export!]!
+
+    history: [FileChange!]!
+    atRevision(sha: String!): File
+    firstRevision: Revision
+    latestChange: FileChange
+}
+
+type FileChange {
+    kind: String!
+    path: String!
+    oldPath: String
+    addedLines: Int
+    removedLines: Int
+    isBinary: Boolean!
+
+    revision: Revision!
+    file: File
+    previous: File
 }
 
 type FunctionDecl {

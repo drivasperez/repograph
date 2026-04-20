@@ -19,7 +19,7 @@ use crate::analysis::{
     ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
     InterfaceDecl, Method, MethodKind, TypeAliasDecl,
 };
-use crate::git::is_binary_bytes;
+use crate::git::{FileChange as GitFileChange, WalkMode, is_binary_bytes};
 use crate::model::{
     FileRow, RepographModel, RevisionMeta, RevisionSnapshot, children_of, files_under,
 };
@@ -98,6 +98,14 @@ pub enum Vertex {
         file: Arc<FileRow>,
         decl: Arc<Export>,
     },
+    // r[impl schema.file-change]
+    FileChange {
+        rev: Arc<RevisionMeta>,
+        /// Parent revision used as the "before" side of the diff. `None` iff the commit
+        /// had no parents (initial commit).
+        parent_sha: Option<String>,
+        change: Arc<GitFileChange>,
+    },
 }
 
 impl Vertex {
@@ -115,6 +123,7 @@ impl Vertex {
             Vertex::EnumDecl { .. } => "EnumDecl",
             Vertex::Import { .. } => "Import",
             Vertex::Export { .. } => "Export",
+            Vertex::FileChange { .. } => "FileChange",
         }
     }
 }
@@ -217,6 +226,47 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 let sha = self.model.head_sha().expect("head sha");
                 let snap = self.model.snapshot(&sha).expect("head snapshot");
                 vertex_iter_files(&snap, &snap.meta)
+            }
+            "RevisionsOnBranch" => {
+                let name = match parameters.get("name") {
+                    Some(FieldValue::String(s)) => s.to_string(),
+                    _ => return Box::new(std::iter::empty()),
+                };
+                let mode = walk_mode_from(parameters, "firstParentOnly");
+                let Ok(shas) = self.model.revisions_on_branch(&name, mode) else {
+                    return Box::new(std::iter::empty());
+                };
+                let model = self.model.clone();
+                Box::new(shas.into_iter().filter_map(move |sha| {
+                    model
+                        .snapshot(&sha)
+                        .ok()
+                        .map(|snap| Vertex::Revision(Arc::new(snap.meta.clone())))
+                }))
+            }
+            "RevisionsInRange" => {
+                let to = match parameters.get("to") {
+                    Some(FieldValue::String(s)) => s.to_string(),
+                    _ => return Box::new(std::iter::empty()),
+                };
+                let from = match parameters.get("from") {
+                    Some(FieldValue::String(s)) => Some(s.to_string()),
+                    _ => None,
+                };
+                let mode = walk_mode_from(parameters, "firstParentOnly");
+                let Ok(shas) = self
+                    .model
+                    .revisions_in_range(from.as_deref(), &to, mode)
+                else {
+                    return Box::new(std::iter::empty());
+                };
+                let model = self.model.clone();
+                Box::new(shas.into_iter().filter_map(move |sha| {
+                    model
+                        .snapshot(&sha)
+                        .ok()
+                        .map(|snap| Vertex::Revision(Arc::new(snap.meta.clone())))
+                }))
             }
             other => panic!("unknown starting edge: {other}"),
         }
@@ -451,6 +501,15 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 })
             }
 
+            // ---- FileChange ----
+            ("FileChange", p) => {
+                let prop = p.to_string();
+                resolve_property_with(contexts, move |v| match v {
+                    Vertex::FileChange { change, .. } => file_change_property(change, &prop),
+                    _ => FieldValue::Null,
+                })
+            }
+
             (ty, p) => panic!("unknown property {ty}.{p}"),
         }
     }
@@ -510,6 +569,69 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                         } else {
                             Box::new(std::iter::empty())
                         }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Revision", "parents") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Revision(m) => {
+                        let Ok(shas) = model.parents_of(&m.sha) else {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        };
+                        let model_cloned = model.clone();
+                        let parents: Vec<Vertex> = shas
+                            .into_iter()
+                            .filter_map(|p| {
+                                model_cloned
+                                    .snapshot(&p)
+                                    .ok()
+                                    .map(|snap| Vertex::Revision(Arc::new(snap.meta.clone())))
+                            })
+                            .collect();
+                        Box::new(parents.into_iter())
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Revision", "firstParent") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Revision(m) => {
+                        let Ok(shas) = model.parents_of(&m.sha) else {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        };
+                        if let Some(p) = shas.into_iter().next() {
+                            match model.snapshot(&p) {
+                                Ok(snap) => Box::new(std::iter::once(Vertex::Revision(Arc::new(
+                                    snap.meta.clone(),
+                                )))),
+                                Err(_) => Box::new(std::iter::empty()),
+                            }
+                        } else {
+                            Box::new(std::iter::empty())
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Revision", edge @ ("changes" | "addedFiles" | "modifiedFiles" | "removedFiles" | "renames")) => {
+                let model = model.clone();
+                let edge = edge.to_string();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Revision(m) => {
+                        let (parent_sha, changes) = match model.changes_at(&m.sha) {
+                            Ok(x) => x,
+                            Err(_) => return Box::new(std::iter::empty()) as VertexIterator<'a, _>,
+                        };
+                        revision_edge_to_vertices(
+                            m.clone(),
+                            parent_sha,
+                            changes,
+                            &edge,
+                            model.clone(),
+                        )
                     }
                     _ => Box::new(std::iter::empty()),
                 })
@@ -629,6 +751,151 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 })
             }
 
+            // ---- File time-travel edges ----
+            // r[impl schema.file.time-travel]
+            ("File", "history") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { rev, row } => {
+                        let out = file_history(&model, &rev.sha, &row.path);
+                        Box::new(out.into_iter()) as VertexIterator<'a, _>
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("File", "atRevision") => {
+                let model = model.clone();
+                let target_sha = match _parameters.get("sha") {
+                    Some(FieldValue::String(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { row, .. } => {
+                        let Ok(snap) = model.snapshot(&target_sha) else {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        };
+                        // Rename-aware resolution: follow the rename chain forward from the
+                        // vertex's own revision down to `target_sha`, then back up from
+                        // `target_sha` toward the vertex.
+                        let resolved = resolve_path_at_revision(&model, &row.path, &target_sha);
+                        match resolved {
+                            Some(p) => {
+                                if let Some(&idx) = snap.files_by_path.get(&p) {
+                                    Box::new(std::iter::once(Vertex::File {
+                                        rev: Arc::new(snap.meta.clone()),
+                                        row: Arc::new(snap.files[idx].clone()),
+                                    }))
+                                } else {
+                                    Box::new(std::iter::empty())
+                                }
+                            }
+                            None => Box::new(std::iter::empty()),
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("File", "firstRevision") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { rev, row } => {
+                        let hist = file_history(&model, &rev.sha, &row.path);
+                        // Added is always the last entry in reverse-chronological history.
+                        let added = hist.into_iter().rev().find_map(|v| match v {
+                            Vertex::FileChange { rev, change, .. }
+                                if change.kind == crate::git::ChangeKind::Added =>
+                            {
+                                Some(Vertex::Revision(rev))
+                            }
+                            _ => None,
+                        });
+                        match added {
+                            Some(v) => Box::new(std::iter::once(v)) as VertexIterator<'a, _>,
+                            None => Box::new(std::iter::empty()),
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("File", "latestChange") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { rev, row } => {
+                        let hist = file_history(&model, &rev.sha, &row.path);
+                        match hist.into_iter().next() {
+                            Some(v) => Box::new(std::iter::once(v)) as VertexIterator<'a, _>,
+                            None => Box::new(std::iter::empty()),
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+
+            // ---- FileChange edges ----
+            ("FileChange", "revision") => resolve_neighbors_with(contexts, |v| match v {
+                Vertex::FileChange { rev, .. } => {
+                    Box::new(std::iter::once(Vertex::Revision(rev.clone())))
+                }
+                _ => Box::new(std::iter::empty()),
+            }),
+            ("FileChange", "file") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FileChange { rev, change, .. } => {
+                        use crate::git::ChangeKind;
+                        if matches!(change.kind, ChangeKind::Removed) {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        }
+                        let Ok(snap) = model.snapshot(&rev.sha) else {
+                            return Box::new(std::iter::empty());
+                        };
+                        if let Some(&idx) = snap.files_by_path.get(&change.path) {
+                            Box::new(std::iter::once(Vertex::File {
+                                rev: rev.clone(),
+                                row: Arc::new(snap.files[idx].clone()),
+                            }))
+                        } else {
+                            Box::new(std::iter::empty())
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("FileChange", "previous") => {
+                let model = model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FileChange {
+                        parent_sha, change, ..
+                    } => {
+                        use crate::git::ChangeKind;
+                        if matches!(change.kind, ChangeKind::Added) {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        }
+                        let Some(parent_sha) = parent_sha.as_ref() else {
+                            return Box::new(std::iter::empty());
+                        };
+                        let Ok(parent_snap) = model.snapshot(parent_sha) else {
+                            return Box::new(std::iter::empty());
+                        };
+                        let prev_path = match change.kind {
+                            ChangeKind::Renamed | ChangeKind::Copied => {
+                                change.old_path.clone().unwrap_or_else(|| change.path.clone())
+                            }
+                            _ => change.path.clone(),
+                        };
+                        if let Some(&idx) = parent_snap.files_by_path.get(&prev_path) {
+                            Box::new(std::iter::once(Vertex::File {
+                                rev: Arc::new(parent_snap.meta.clone()),
+                                row: Arc::new(parent_snap.files[idx].clone()),
+                            }))
+                        } else {
+                            Box::new(std::iter::empty())
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+
             // ---- Back-edges on code-decl vertices ----
             (
                 "FunctionDecl" | "ArrowFunctionDecl" | "ClassDecl" | "InterfaceDecl"
@@ -685,6 +952,167 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
         // No subtyping in the current schema.
         unreachable!("repograph schema has no type coercions")
     }
+}
+
+fn walk_mode_from(parameters: &EdgeParameters, key: &str) -> WalkMode {
+    match parameters.get(key) {
+        Some(FieldValue::Boolean(true)) => WalkMode::FirstParent,
+        _ => WalkMode::FullDag,
+    }
+}
+
+/// Given a Revision's computed `(parent_sha, changes)`, project the subset the caller
+/// asked for into Trustfall vertices.
+// r[impl schema.revision.fields]
+fn revision_edge_to_vertices<'a>(
+    rev: Arc<RevisionMeta>,
+    parent_sha: Option<String>,
+    changes: Vec<GitFileChange>,
+    edge: &str,
+    model: Arc<RepographModel>,
+) -> VertexIterator<'a, Vertex> {
+    use crate::git::ChangeKind;
+    let parent_sha = parent_sha;
+    let snap = model.snapshot(&rev.sha).ok();
+    let mut out: Vec<Vertex> = Vec::new();
+    for change in changes {
+        match edge {
+            "changes" => out.push(Vertex::FileChange {
+                rev: rev.clone(),
+                parent_sha: parent_sha.clone(),
+                change: Arc::new(change),
+            }),
+            "addedFiles" => {
+                if matches!(change.kind, ChangeKind::Added)
+                    && let Some(snap) = snap.as_ref()
+                    && let Some(&idx) = snap.files_by_path.get(&change.path)
+                {
+                    out.push(Vertex::File {
+                        rev: rev.clone(),
+                        row: Arc::new(snap.files[idx].clone()),
+                    });
+                }
+            }
+            "modifiedFiles" => {
+                if matches!(change.kind, ChangeKind::Modified)
+                    && let Some(snap) = snap.as_ref()
+                    && let Some(&idx) = snap.files_by_path.get(&change.path)
+                {
+                    out.push(Vertex::File {
+                        rev: rev.clone(),
+                        row: Arc::new(snap.files[idx].clone()),
+                    });
+                }
+            }
+            "removedFiles" => {
+                if matches!(change.kind, ChangeKind::Removed) {
+                    out.push(Vertex::FileChange {
+                        rev: rev.clone(),
+                        parent_sha: parent_sha.clone(),
+                        change: Arc::new(change),
+                    });
+                }
+            }
+            "renames" => {
+                if matches!(change.kind, ChangeKind::Renamed | ChangeKind::Copied) {
+                    out.push(Vertex::FileChange {
+                        rev: rev.clone(),
+                        parent_sha: parent_sha.clone(),
+                        change: Arc::new(change),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Box::new(out.into_iter())
+}
+
+/// Walk the DAG from `start_sha` backwards and collect every `FileChange` that touches
+/// the file at `path`, following renames through `old_path`. Returns vertices in reverse
+/// chronological order (committer-time desc with topological tiebreak).
+// r[impl schema.invariant.history-order]
+// r[impl schema.file.time-travel]
+fn file_history(
+    model: &Arc<RepographModel>,
+    start_sha: &str,
+    start_path: &str,
+) -> Vec<Vertex> {
+    let Ok(shas) = model.revisions_in_range(None, start_sha, WalkMode::FullDag) else {
+        return Vec::new();
+    };
+    let mut current_path = start_path.to_string();
+    let mut out = Vec::new();
+    for sha in shas {
+        let (parent_sha, changes) = match model.changes_at(&sha) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let Ok(snap) = model.snapshot(&sha) else {
+            continue;
+        };
+        let rev_arc = Arc::new(snap.meta.clone());
+        for change in changes {
+            if change.path == current_path {
+                // This change touches the file. Walk through renames by updating
+                // `current_path` so earlier history tracks the pre-rename path.
+                let parent_sha_clone = parent_sha.clone();
+                out.push(Vertex::FileChange {
+                    rev: rev_arc.clone(),
+                    parent_sha: parent_sha_clone,
+                    change: Arc::new(change.clone()),
+                });
+                if matches!(
+                    change.kind,
+                    crate::git::ChangeKind::Renamed | crate::git::ChangeKind::Copied
+                ) && let Some(old) = &change.old_path
+                {
+                    current_path = old.clone();
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Walk from `source_sha` toward `target_sha` following renames, yielding the path the
+/// file has at `target_sha` if it still exists there.
+fn resolve_path_at_revision(
+    model: &Arc<RepographModel>,
+    source_path: &str,
+    target_sha: &str,
+) -> Option<String> {
+    // Try exact path first — the common case and much cheaper.
+    if let Ok(snap) = model.snapshot(target_sha)
+        && snap.files_by_path.contains_key(source_path)
+    {
+        return Some(source_path.to_string());
+    }
+    // For a richer implementation we'd walk both forward and backward from the source
+    // revision. Given phase-5 scope, we approximate: look at the full history of the
+    // target revision and see if the file was ever known as `source_path`.
+    let Ok(shas) = model.revisions_in_range(None, target_sha, WalkMode::FullDag) else {
+        return None;
+    };
+    let mut current_path: String = source_path.to_string();
+    for sha in shas {
+        let (_parent_sha, changes) = match model.changes_at(&sha) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let cur = current_path.clone();
+        for change in changes {
+            if matches!(
+                change.kind,
+                crate::git::ChangeKind::Renamed | crate::git::ChangeKind::Copied
+            ) && change.old_path.as_deref() == Some(cur.as_str())
+            {
+                current_path = change.path.clone();
+            }
+        }
+    }
+    Some(current_path)
 }
 
 fn vertex_iter_files<'a>(
@@ -950,6 +1378,37 @@ fn import_property(d: &Import, p: &str) -> FieldValue {
         "hasNamespace" => FieldValue::Boolean(d.has_namespace),
         "startLine" => FieldValue::Int64(d.loc.start_line as i64),
         "endLine" => FieldValue::Int64(d.loc.end_line as i64),
+        _ => FieldValue::Null,
+    }
+}
+
+fn file_change_property(c: &GitFileChange, p: &str) -> FieldValue {
+    use crate::git::ChangeKind;
+    match p {
+        "kind" => FieldValue::String(
+            match c.kind {
+                ChangeKind::Added => "added",
+                ChangeKind::Modified => "modified",
+                ChangeKind::Removed => "removed",
+                ChangeKind::Renamed => "renamed",
+                ChangeKind::Copied => "copied",
+            }
+            .into(),
+        ),
+        "path" => FieldValue::String(c.path.clone().into()),
+        "oldPath" => match &c.old_path {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
+        "addedLines" => match c.added_lines {
+            Some(n) => FieldValue::Int64(n as i64),
+            None => FieldValue::Null,
+        },
+        "removedLines" => match c.removed_lines {
+            Some(n) => FieldValue::Int64(n as i64),
+            None => FieldValue::Null,
+        },
+        "isBinary" => FieldValue::Boolean(c.is_binary),
         _ => FieldValue::Null,
     }
 }

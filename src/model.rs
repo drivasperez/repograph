@@ -15,7 +15,7 @@ use gix::ObjectId;
 
 use crate::analysis::{Facts, LanguageAnalyzer, OxcAnalyzer, ParseOutcome};
 use crate::cache::{AnalyzerIdentity, Cache, FACTS_FORMAT_VERSION, decode_facts, encode_facts};
-use crate::git::{GitError, Repository, TreeEntry};
+use crate::git::{FileChange, GitError, Repository, Revision, TreeEntry, WalkMode};
 
 /// Errors emitted by the model layer.
 // r[impl arch.errors.typed]
@@ -139,6 +139,119 @@ impl RepographModel {
 
     pub fn head_sha(&self) -> Result<String, ModelError> {
         Ok(self.repo.head()?.sha())
+    }
+
+    /// Commit parents of `sha`, in the order git records them. Empty for the initial commit.
+    // r[impl schema.revision.fields]
+    pub fn parents_of(&self, sha: &str) -> Result<Vec<String>, ModelError> {
+        let rev = self
+            .repo
+            .revision(sha)
+            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
+        let commit = self
+            .repo
+            .gix()
+            .find_commit(rev.id())
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
+        let mut parents = Vec::new();
+        for p in commit.parent_ids() {
+            parents.push(p.detach().to_hex().to_string());
+        }
+        Ok(parents)
+    }
+
+    /// Compute the file changes introduced by `sha` compared to its first parent. For the
+    /// initial commit, every tree entry appears as an `Added` change.
+    pub fn changes_at(
+        &self,
+        sha: &str,
+    ) -> Result<(Option<String>, Vec<FileChange>), ModelError> {
+        let rev = self
+            .repo
+            .revision(sha)
+            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
+        let parents = self.parents_of(sha)?;
+        if parents.is_empty() {
+            // Initial commit: every file is "added".
+            let entries = self.repo.list_tree(&rev)?;
+            let mut out = Vec::new();
+            for entry in entries {
+                let bytes = self.blob_bytes(&entry.blob_sha)?;
+                let is_binary = crate::git::is_binary_bytes(&bytes);
+                let (added, removed) = if is_binary {
+                    (None, None)
+                } else {
+                    let lines = count_lines_bytes(&bytes);
+                    (Some(lines), Some(0))
+                };
+                out.push(FileChange {
+                    kind: crate::git::ChangeKind::Added,
+                    path: entry.path,
+                    old_path: None,
+                    added_lines: added,
+                    removed_lines: removed,
+                    blob_sha: Some(entry.blob_sha),
+                    is_binary,
+                });
+            }
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+            return Ok((None, out));
+        }
+        let parent_rev = Revision::new(
+            self.repo
+                .revision(&parents[0])
+                .map_err(|_| ModelError::RevisionNotFound(parents[0].clone()))?
+                .id(),
+        );
+        let changes = self.repo.diff(&parent_rev, &rev, 0.5)?;
+        Ok((Some(parents[0].clone()), changes))
+    }
+
+    /// The ordered (newest-first) list of revisions on a branch, with the given walk mode.
+    pub fn revisions_on_branch(
+        &self,
+        branch: &str,
+        mode: WalkMode,
+    ) -> Result<Vec<String>, ModelError> {
+        let revs = self.repo.revisions_on_branch(branch, mode)?;
+        Ok(revs.into_iter().map(|r| r.sha()).collect())
+    }
+
+    /// Revisions in the range `(from, to]`.
+    pub fn revisions_in_range(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        mode: WalkMode,
+    ) -> Result<Vec<String>, ModelError> {
+        let to_rev = self
+            .repo
+            .revision(to)
+            .map_err(|_| ModelError::RevisionNotFound(to.to_string()))?;
+        let from_rev = if let Some(sha) = from {
+            Some(
+                self.repo
+                    .revision(sha)
+                    .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let revs = self
+            .repo
+            .revisions_in_range(from_rev.as_ref(), &to_rev, mode)?;
+        Ok(revs.into_iter().map(|r| r.sha()).collect())
+    }
+
+    /// Lookup the `FileRow` for `path` at `sha`. If `path` was renamed, callers must
+    /// resolve the rename by following `FileChange::old_path` themselves — this function
+    /// returns `None` if the exact path isn't in the tree.
+    pub fn file_at(&self, sha: &str, path: &str) -> Result<Option<FileRow>, ModelError> {
+        let snap = self.snapshot(sha)?;
+        Ok(snap
+            .files_by_path
+            .get(path)
+            .map(|&idx| snap.files[idx].clone()))
     }
 
     /// Resolve and memo-cache a revision snapshot by full SHA.
@@ -280,6 +393,18 @@ impl RepographModel {
         let arc = Arc::new(facts);
         self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
         Ok(arc)
+    }
+}
+
+fn count_lines_bytes(bytes: &[u8]) -> u32 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let nl = bytes.iter().filter(|b| **b == b'\n').count() as u32;
+    if bytes.ends_with(b"\n") {
+        nl
+    } else {
+        nl + 1
     }
 }
 
