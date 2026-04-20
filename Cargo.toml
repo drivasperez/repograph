@@ -9,5 +9,9 @@ license = "MIT OR Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
+gix = { version = "0.81.0", features = ["blob-diff", "revision", "attributes"] }
+thiserror = "2.0.18"
+tracing = "0.1.44"
 
 [dev-dependencies]
+tempfile = "3.27.0"
