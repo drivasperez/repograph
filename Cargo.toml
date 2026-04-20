@@ -20,6 +20,7 @@ rusqlite = { version = "0.39.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.18"
 tracing = "0.1.44"
+trustfall = "0.8.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

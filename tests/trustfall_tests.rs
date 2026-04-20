@@ -1,0 +1,409 @@
+//! Trustfall adapter verification tests — single-revision queries against fixture repos.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use repograph::model::RepographModel;
+use repograph::trustfall_adapter::{RepographAdapter, execute_query, schema, schema_sdl};
+use trustfall::FieldValue;
+use trustfall::provider::check_adapter_invariants;
+
+use crate::support::fixture::FixtureRepo;
+
+fn model_for(fixture: &FixtureRepo) -> Arc<RepographModel> {
+    Arc::new(RepographModel::open_with_memory_cache(fixture.path()).unwrap())
+}
+
+fn run(
+    model: &Arc<RepographModel>,
+    query: &str,
+) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
+    execute_query(model.clone(), query, BTreeMap::new()).unwrap()
+}
+
+fn field_str(row: &BTreeMap<Arc<str>, FieldValue>, name: &str) -> String {
+    match row.get(name).unwrap_or(&FieldValue::Null) {
+        FieldValue::String(s) => s.to_string(),
+        other => panic!("{name} is not a string: {other:?}"),
+    }
+}
+
+fn field_int(row: &BTreeMap<Arc<str>, FieldValue>, name: &str) -> i64 {
+    match row.get(name).unwrap_or(&FieldValue::Null) {
+        FieldValue::Int64(i) => *i,
+        FieldValue::Uint64(i) => *i as i64,
+        other => panic!("{name} is not an int: {other:?}"),
+    }
+}
+
+fn field_bool(row: &BTreeMap<Arc<str>, FieldValue>, name: &str) -> bool {
+    match row.get(name).unwrap_or(&FieldValue::Null) {
+        FieldValue::Boolean(b) => *b,
+        other => panic!("{name} is not a bool: {other:?}"),
+    }
+}
+
+// r[verify api.schema-sdl-published]
+#[test]
+fn schema_sdl_matches_parsed_schema() {
+    // If the SDL parses without error, the published SDL and the Schema used by the
+    // adapter agree — the adapter uses `schema()` which parses the same SDL.
+    let _ = schema();
+    assert!(schema_sdl().contains("type Revision"));
+}
+
+// r[verify arch.layers.trustfall]
+// r[verify schema.revision-scoped]
+#[test]
+fn head_returns_a_revision_with_all_fields() {
+    let mut f = FixtureRepo::new();
+    f.write("src/index.ts", "export const x = 1;\n");
+    let sha = f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Head {
+                sha @output
+                shortSha @output
+                authorName @output
+                authorEmail @output
+                authoredTs @output
+                committerTs @output
+                shortMessage @output
+            }
+        }
+        "#,
+    );
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(field_str(r, "sha"), sha);
+    assert_eq!(field_str(r, "shortSha").len(), 7);
+    assert_eq!(field_str(r, "authorName"), "Fixture");
+    assert_eq!(field_str(r, "authorEmail"), "fixture@example.com");
+    assert_eq!(field_str(r, "shortMessage"), "c1");
+    // Authored/committer ts are the fixture clock: 2000-01-01 + 0 * 60s.
+    assert_eq!(field_int(r, "authoredTs"), 946_684_800);
+    assert_eq!(field_int(r, "committerTs"), 946_684_800);
+}
+
+// r[verify schema.entry-points]
+#[test]
+fn revision_lookup_by_sha_and_branch() {
+    let mut f = FixtureRepo::new();
+    f.write("a", "1\n");
+    let sha = f.commit("c1", "only");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        &format!(
+            r#"
+            query {{
+                Revision(sha: "{sha}") {{
+                    sha @output
+                }}
+            }}
+            "#
+        ),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(field_str(&rows[0], "sha"), sha);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Branch(name: "main") {
+                sha @output
+                shortMessage @output
+            }
+        }
+        "#,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(field_str(&rows[0], "sha"), sha);
+    assert_eq!(field_str(&rows[0], "shortMessage"), "only");
+}
+
+// r[verify schema.directory.fields]
+// r[verify schema.invariant.subfiles]
+#[test]
+fn directory_all_files_equals_union_of_subdirs() {
+    let mut f = FixtureRepo::new();
+    f.write("src/a.ts", "export const a = 1;\n");
+    f.write("src/nested/b.ts", "export const b = 1;\n");
+    f.write("src/nested/deeper/c.ts", "export const c = 1;\n");
+    f.write("README.md", "hi\n");
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Root {
+                allFiles { path: relativePath @output }
+            }
+        }
+        "#,
+    );
+    let paths: Vec<String> = rows.iter().map(|r| field_str(r, "path")).collect();
+    let mut paths = paths;
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "README.md".to_string(),
+            "src/a.ts".into(),
+            "src/nested/b.ts".into(),
+            "src/nested/deeper/c.ts".into(),
+        ]
+    );
+
+    // And under `src`, allFiles == its files ∪ its subdirs' allFiles.
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Head {
+                root {
+                    subdirectories {
+                        dir: relativePath @output
+                        allFiles { path: relativePath @output }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let src_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| field_str(r, "dir") == "src")
+        .map(|r| field_str(r, "path"))
+        .collect();
+    assert_eq!(src_rows.len(), 3);
+    let mut src_rows = src_rows;
+    src_rows.sort();
+    assert_eq!(
+        src_rows,
+        vec![
+            "src/a.ts".to_string(),
+            "src/nested/b.ts".into(),
+            "src/nested/deeper/c.ts".into(),
+        ]
+    );
+}
+
+// r[verify schema.file.fields]
+// r[verify schema.code-decls]
+#[test]
+fn file_fields_and_code_decl_edges() {
+    let mut f = FixtureRepo::new();
+    let src = "\
+export function foo() {
+    return 1;
+}
+
+export class Bar {
+    constructor() {}
+    method() {}
+}
+
+export interface I { x: number }
+export type T = string;
+export enum E { A, B }
+import { useState } from 'react';
+";
+    f.write("src/x.ts", src);
+    let sha = f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        &format!(
+            r#"
+            query {{
+                Revision(sha: "{sha}") {{
+                    file(path: "src/x.ts") {{
+                        path: relativePath @output
+                        language @output
+                        isBinary @output
+                        functionDecls {{
+                            fn: name @output
+                            isExported @output
+                        }}
+                    }}
+                }}
+            }}
+            "#
+        ),
+    );
+    // oxc expands a class with two methods into… functionDecls should only include `foo`.
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(field_str(r, "path"), "src/x.ts");
+    assert_eq!(field_str(r, "language"), "typescript");
+    assert!(!field_bool(r, "isBinary"));
+    assert_eq!(field_str(r, "fn"), "foo");
+    assert!(field_bool(r, "isExported"));
+
+    // Class + method extraction.
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                classDecls {
+                    cls: name @output
+                    methods {
+                        method: name @output
+                        kind @output
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let mut methods: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (field_str(r, "method"), field_str(r, "kind")))
+        .collect();
+    methods.sort();
+    assert_eq!(
+        methods,
+        vec![
+            ("constructor".to_string(), "constructor".into()),
+            ("method".into(), "method".into()),
+        ]
+    );
+
+    // Interfaces, types, enums, imports, exports all exist.
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                interfaceDecls { i: name @output }
+            }
+        }
+        "#,
+    );
+    let names: Vec<String> = rows.iter().map(|r| field_str(r, "i")).collect();
+    assert_eq!(names, vec!["I".to_string()]);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                imports { spec: specifier @output }
+            }
+        }
+        "#,
+    );
+    let specs: Vec<String> = rows.iter().map(|r| field_str(r, "spec")).collect();
+    assert_eq!(specs, vec!["react".to_string()]);
+}
+
+// r[verify correctness.differential.analyzer-ground-truth]
+#[test]
+fn facts_via_adapter_match_direct_oxc_parse() {
+    let mut f = FixtureRepo::new();
+    let src = "\
+export function a() {}
+export const b = () => 1;
+class C { constructor() {} }
+";
+    f.write("x.ts", src);
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    // Ground truth via direct oxc parse.
+    let alloc = oxc_allocator::Allocator::default();
+    let source_type = oxc_span::SourceType::ts();
+    let ret = oxc_parser::Parser::new(&alloc, src, source_type).parse();
+    assert!(ret.errors.is_empty());
+    let mut gt_fns = 0usize;
+    for stmt in &ret.program.body {
+        use oxc_ast::ast::*;
+        if let Statement::FunctionDeclaration(_) = stmt {
+            gt_fns += 1;
+        }
+        if let Statement::ExportNamedDeclaration(ex) = stmt
+            && let Some(Declaration::FunctionDeclaration(_)) = &ex.declaration
+        {
+            gt_fns += 1;
+        }
+    }
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                functionDecls {
+                    name @output
+                }
+            }
+        }
+        "#,
+    );
+    assert_eq!(rows.len(), gt_fns);
+}
+
+// r[verify schema.invariant.blob-identity]
+#[test]
+fn two_files_with_same_blob_sha_produce_equivalent_facts() {
+    let mut f = FixtureRepo::new();
+    let src = "export const shared = 1;\n";
+    f.write("a/x.ts", src);
+    f.write("b/x.ts", src);
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                blobSha @output
+                exports {
+                    kind @output
+                    names @output
+                }
+            }
+        }
+        "#,
+    );
+    let mut by_path: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut blob_by_path: BTreeMap<String, String> = BTreeMap::new();
+    for r in &rows {
+        let p = field_str(r, "path");
+        let kind = field_str(r, "kind");
+        let names = field_str(r, "names");
+        by_path.entry(p.clone()).or_default().push((kind, names));
+        blob_by_path.insert(p, field_str(r, "blobSha"));
+    }
+    assert_eq!(blob_by_path["a/x.ts"], blob_by_path["b/x.ts"]);
+    assert_eq!(by_path["a/x.ts"], by_path["b/x.ts"]);
+}
+
+// r[verify correctness.no-order-assumptions]
+#[test]
+fn adapter_invariants_hold() {
+    let mut f = FixtureRepo::new();
+    f.write("a.ts", "export const a = 1;\n");
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+    let adapter = RepographAdapter::new(model);
+    // Trustfall's built-in adapter invariant checker — exercises starting edges and
+    // basic consistency.
+    check_adapter_invariants(schema(), adapter);
+}

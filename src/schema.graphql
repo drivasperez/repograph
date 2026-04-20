@@ -1,14 +1,155 @@
-"""
-Repograph schema (placeholder).
+# Repograph Trustfall schema.
+#
+# Every vertex except Revision exists in the context of exactly one revision.
+# Navigating to a vertex implicitly fixes its revision.
+#
+# See docs/spec/repograph.md section 6 for the authoritative requirements.
 
-The real schema lands in Phase 3. This stub exists so that `schema_sdl()` has
-something to return and CI can enforce the presence of the SDL file from day one.
-"""
 schema {
     query: RootSchemaQuery
 }
 
+directive @filter(op: String!, value: [String!]) on FIELD | INLINE_FRAGMENT
+directive @tag(name: String) on FIELD
+directive @output(name: String) on FIELD
+directive @optional on FIELD
+directive @recurse(depth: Int!) on FIELD
+directive @fold on FIELD
+directive @transform(op: String!) on FIELD
+
 type RootSchemaQuery {
-    """Phase 3 placeholder. Real entry points land alongside the adapter."""
-    Nothing: String
+    Head: Revision!
+    Revision(sha: String!): Revision
+    Branch(name: String!): Revision
+    Root: Directory!
+    Files: [File!]!
+}
+
+type Revision {
+    sha: String!
+    shortSha: String!
+    authorName: String!
+    authorEmail: String!
+    authoredTs: Int!
+    committerTs: Int!
+    shortMessage: String!
+    message: String!
+
+    root: Directory!
+    file(path: String!): File
+    files: [File!]!
+}
+
+type Directory {
+    name: String!
+    relativePath: String!
+
+    revision: Revision!
+    files: [File!]!
+    subdirectories: [Directory!]!
+    allFiles: [File!]!
+    parent: Directory
+}
+
+type File {
+    name: String!
+    relativePath: String!
+    blobSha: String!
+    lines: Int
+    bytes: Int!
+    content: String
+    language: String
+    isBinary: Boolean!
+
+    revision: Revision!
+    directory: Directory!
+
+    functionDecls: [FunctionDecl!]!
+    arrowFunctions: [ArrowFunctionDecl!]!
+    classDecls: [ClassDecl!]!
+    interfaceDecls: [InterfaceDecl!]!
+    typeAliasDecls: [TypeAliasDecl!]!
+    enumDecls: [EnumDecl!]!
+    imports: [Import!]!
+    exports: [Export!]!
+}
+
+type FunctionDecl {
+    name: String
+    isExported: Boolean!
+    isAsync: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type ArrowFunctionDecl {
+    bindingName: String
+    isExported: Boolean!
+    isAsync: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type ClassDecl {
+    name: String
+    isExported: Boolean!
+    startLine: Int!
+    endLine: Int!
+    ctorCount: Int!
+    file: File!
+    methods: [Method!]!
+}
+
+type Method {
+    name: String!
+    isStatic: Boolean!
+    kind: String!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type InterfaceDecl {
+    name: String!
+    isExported: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type TypeAliasDecl {
+    name: String!
+    isExported: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type EnumDecl {
+    name: String!
+    isExported: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type Import {
+    specifier: String!
+    isTypeOnly: Boolean!
+    hasDefault: Boolean!
+    hasNamespace: Boolean!
+    startLine: Int!
+    endLine: Int!
+    file: File!
+}
+
+type Export {
+    kind: String!
+    source: String
+    names: String!
+    startLine: Int!
+    endLine: Int!
+    file: File!
 }
