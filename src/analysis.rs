@@ -1,7 +1,7 @@
 //! Language analyzers.
 //!
 //! Analyzers turn source bytes into facts. The public entry point is the
-//! `LanguageAnalyzer` trait; the v1 implementation is oxc-based and handles TypeScript
+//! [`LanguageAnalyzer`] trait; the v1 implementation is oxc-based and handles TypeScript
 //! and JavaScript.
 //!
 //! Analyzers receive source bytes and nothing else — they have no access to the git
@@ -9,3 +9,692 @@
 //!
 //! Requirements covered: `arch.layers.analysis`, `analysis.parser.oxc`,
 //! `analysis.parser.version-recorded`, `analysis.facts.*`, `analysis.failure.*`.
+
+use serde::{Deserialize, Serialize};
+
+/// Raw byte-offset span into the original source plus the 1-indexed line range that covers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loc {
+    pub start_byte: u32,
+    pub end_byte: u32,
+    /// 1-indexed start line.
+    pub start_line: u32,
+    /// 1-indexed end line.
+    pub end_line: u32,
+}
+
+/// Facts extracted from one source file.
+// r[impl analysis.facts.function-decls]
+// r[impl analysis.facts.arrow-functions]
+// r[impl analysis.facts.class-decls]
+// r[impl analysis.facts.methods]
+// r[impl analysis.facts.interface-decls]
+// r[impl analysis.facts.type-aliases]
+// r[impl analysis.facts.enum-decls]
+// r[impl analysis.facts.imports]
+// r[impl analysis.facts.exports]
+// r[impl analysis.facts.line-counts]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    pub function_decls: Vec<FunctionDecl>,
+    pub arrow_functions: Vec<ArrowFunctionDecl>,
+    pub class_decls: Vec<ClassDecl>,
+    pub interface_decls: Vec<InterfaceDecl>,
+    pub type_alias_decls: Vec<TypeAliasDecl>,
+    pub enum_decls: Vec<EnumDecl>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    pub total_lines: u32,
+    pub blank_lines: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionDecl {
+    pub name: Option<String>,
+    pub is_exported: bool,
+    pub is_async: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrowFunctionDecl {
+    pub binding_name: Option<String>,
+    pub is_exported: bool,
+    pub is_async: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassDecl {
+    pub name: Option<String>,
+    pub is_exported: bool,
+    pub loc: Loc,
+    pub ctor_count: u32,
+    pub methods: Vec<Method>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Method {
+    pub name: String,
+    pub is_static: bool,
+    pub kind: MethodKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MethodKind {
+    Method,
+    Constructor,
+    Get,
+    Set,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub is_exported: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub is_exported: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDecl {
+    pub name: String,
+    pub is_exported: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Import {
+    pub specifier: String,
+    pub is_type_only: bool,
+    pub named_imports: Vec<NamedImport>,
+    pub has_default: bool,
+    pub has_namespace: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedImport {
+    pub imported: String,
+    pub local: String,
+    pub is_type_only: bool,
+}
+
+/// Covers `export foo`, `export default foo`, `export * from …`, and
+/// `export { a, b } from "c"` — see [`ExportKind`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Export {
+    pub kind: ExportKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportKind {
+    /// `export const foo = …`, `export function foo() {}`, `export class C {}`, …
+    Named {
+        names: Vec<String>,
+    },
+    /// `export default <expr or decl>`.
+    Default {
+        name: Option<String>,
+    },
+    /// `export * from "mod"`, optionally aliased as `export * as ns from "mod"`.
+    ReExportAll {
+        source: String,
+        alias: Option<String>,
+    },
+    /// `export { a, b as c } from "mod"` — named re-export from another module.
+    ReExportNamed {
+        source: String,
+        specifiers: Vec<ReExportSpecifier>,
+    },
+    /// TS-only: `export = foo` and `export as namespace foo`.
+    TypeScriptAssignment,
+    TypeScriptNamespace {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReExportSpecifier {
+    pub local: String,
+    pub exported: String,
+    pub is_type_only: bool,
+}
+
+/// Outcome of analyzing one source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParseOutcome {
+    Ok(Facts),
+    /// The analyzer reported syntax errors; `diagnostics` is a newline-separated rendering.
+    // r[impl analysis.failure.parse-errors-captured]
+    // r[impl arch.errors.malformed-source]
+    Failed { diagnostics: String },
+    /// Source was not valid UTF-8. Analyzers never do partial parses on non-UTF-8 input.
+    // r[impl analysis.failure.non-utf8]
+    NotUtf8,
+}
+
+/// Stable identity of an analyzer — persisted alongside cached parse results.
+// r[impl analysis.parser.version-recorded]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzerDescriptor {
+    pub language: &'static str,
+    pub parser_name: &'static str,
+    pub parser_version: &'static str,
+}
+
+/// A language analyzer. Implementations get raw source bytes and must be pure functions
+/// of their input — never touch the filesystem, the git layer, or the cache.
+// r[impl arch.layers.analysis]
+pub trait LanguageAnalyzer: Send + Sync {
+    fn descriptor(&self) -> AnalyzerDescriptor;
+    fn supports_extension(&self, ext: &str) -> bool;
+    fn analyze(&self, filename: &str, source: &[u8]) -> ParseOutcome;
+}
+
+/// Oxc package version, pinned at compile time via Cargo. Bump in lockstep with the oxc
+/// dep so cached parse rows track the version that produced them.
+// r[impl analysis.parser.version-recorded]
+pub const OXC_PARSER_VERSION: &str = "0.127.0";
+
+/// The oxc-backed TypeScript/JavaScript analyzer.
+// r[impl analysis.parser.oxc]
+#[derive(Debug, Default, Clone)]
+pub struct OxcAnalyzer;
+
+impl OxcAnalyzer {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn source_type_for(filename: &str) -> oxc_span::SourceType {
+        let lower = filename.to_lowercase();
+        if lower.ends_with(".d.ts") {
+            oxc_span::SourceType::d_ts()
+        } else if lower.ends_with(".tsx") {
+            oxc_span::SourceType::tsx()
+        } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+            oxc_span::SourceType::ts()
+        } else if lower.ends_with(".jsx") {
+            oxc_span::SourceType::jsx()
+        } else if lower.ends_with(".cjs") {
+            oxc_span::SourceType::cjs()
+        } else if lower.ends_with(".mjs") {
+            oxc_span::SourceType::mjs()
+        } else {
+            oxc_span::SourceType::unambiguous()
+        }
+    }
+}
+
+impl LanguageAnalyzer for OxcAnalyzer {
+    fn descriptor(&self) -> AnalyzerDescriptor {
+        AnalyzerDescriptor {
+            language: "typescript",
+            parser_name: "oxc",
+            parser_version: OXC_PARSER_VERSION,
+        }
+    }
+
+    // r[impl scope.typescript-javascript]
+    fn supports_extension(&self, ext: &str) -> bool {
+        matches!(
+            ext,
+            "ts" | "tsx" | "mts" | "cts" | "d.ts" | "js" | "jsx" | "mjs" | "cjs"
+        )
+    }
+
+    fn analyze(&self, filename: &str, source: &[u8]) -> ParseOutcome {
+        // r[impl analysis.failure.non-utf8]
+        let Ok(source_str) = std::str::from_utf8(source) else {
+            return ParseOutcome::NotUtf8;
+        };
+
+        let allocator = oxc_allocator::Allocator::default();
+        let source_type = Self::source_type_for(filename);
+        let ret = oxc_parser::Parser::new(&allocator, source_str, source_type).parse();
+
+        if !ret.errors.is_empty() {
+            // r[impl analysis.failure.parse-errors-captured]
+            let diagnostics = ret
+                .errors
+                .iter()
+                .map(|e| e.message.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return ParseOutcome::Failed { diagnostics };
+        }
+
+        let lines = LineIndex::new(source_str);
+        let facts = extract::extract_facts(&ret.program, &lines);
+        ParseOutcome::Ok(facts)
+    }
+}
+
+/// Maps byte offsets back to 1-indexed line numbers, and counts total / blank lines.
+pub(crate) struct LineIndex {
+    starts: Vec<u32>,
+    total_lines: u32,
+    blank_lines: u32,
+}
+
+impl LineIndex {
+    pub(crate) fn new(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut starts = vec![0u32];
+        for (i, b) in bytes.iter().enumerate() {
+            if *b == b'\n' {
+                starts.push((i + 1) as u32);
+            }
+        }
+
+        let total_lines = if bytes.is_empty() {
+            0
+        } else {
+            let newlines = (starts.len() - 1) as u32;
+            if bytes.ends_with(b"\n") {
+                newlines
+            } else {
+                newlines + 1
+            }
+        };
+
+        let mut blank_lines = 0u32;
+        if !bytes.is_empty() {
+            for i in 0..starts.len() {
+                let start = starts[i] as usize;
+                let end = if i + 1 < starts.len() {
+                    (starts[i + 1] - 1) as usize
+                } else {
+                    bytes.len()
+                };
+                if start >= bytes.len() && end == start {
+                    break;
+                }
+                let slice = &bytes[start..end.min(bytes.len())];
+                if slice.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+                    blank_lines += 1;
+                }
+            }
+        }
+
+        Self {
+            starts,
+            total_lines,
+            blank_lines,
+        }
+    }
+
+    pub(crate) fn line_for(&self, byte_offset: u32) -> u32 {
+        match self.starts.binary_search(&byte_offset) {
+            Ok(i) => (i + 1) as u32,
+            Err(i) => i as u32,
+        }
+    }
+
+    pub(crate) fn loc(&self, span: oxc_span::Span) -> Loc {
+        let end_probe = if span.end > span.start {
+            span.end - 1
+        } else {
+            span.start
+        };
+        Loc {
+            start_byte: span.start,
+            end_byte: span.end,
+            start_line: self.line_for(span.start),
+            end_line: self.line_for(end_probe),
+        }
+    }
+}
+
+mod extract {
+    use super::*;
+    use oxc_ast::ast::*;
+
+    pub(super) fn extract_facts<'a>(program: &Program<'a>, lines: &LineIndex) -> Facts {
+        let mut facts = Facts {
+            total_lines: lines.total_lines,
+            blank_lines: lines.blank_lines,
+            ..Default::default()
+        };
+        for stmt in &program.body {
+            visit_top_level(stmt, false, lines, &mut facts);
+        }
+        facts
+    }
+
+    fn visit_top_level<'a>(
+        stmt: &Statement<'a>,
+        via_export: bool,
+        lines: &LineIndex,
+        facts: &mut Facts,
+    ) {
+        match stmt {
+            Statement::FunctionDeclaration(func) => {
+                facts.function_decls.push(FunctionDecl {
+                    name: func.id.as_ref().map(|id| id.name.to_string()),
+                    is_exported: via_export,
+                    is_async: func.r#async,
+                    loc: lines.loc(func.span),
+                });
+            }
+            Statement::ClassDeclaration(class) => {
+                facts.class_decls.push(class_to_fact(class, via_export, lines));
+            }
+            Statement::VariableDeclaration(var_decl) => {
+                for declarator in &var_decl.declarations {
+                    if let Some(init) = &declarator.init
+                        && let Expression::ArrowFunctionExpression(arrow) = init
+                    {
+                        facts.arrow_functions.push(ArrowFunctionDecl {
+                            binding_name: binding_pattern_name(&declarator.id),
+                            is_exported: via_export,
+                            is_async: arrow.r#async,
+                            loc: lines.loc(arrow.span),
+                        });
+                    }
+                }
+            }
+            Statement::TSInterfaceDeclaration(iface) => {
+                facts.interface_decls.push(InterfaceDecl {
+                    name: iface.id.name.to_string(),
+                    is_exported: via_export,
+                    loc: lines.loc(iface.span),
+                });
+            }
+            Statement::TSTypeAliasDeclaration(ta) => {
+                facts.type_alias_decls.push(TypeAliasDecl {
+                    name: ta.id.name.to_string(),
+                    is_exported: via_export,
+                    loc: lines.loc(ta.span),
+                });
+            }
+            Statement::TSEnumDeclaration(enum_decl) => {
+                facts.enum_decls.push(EnumDecl {
+                    name: enum_decl.id.name.to_string(),
+                    is_exported: via_export,
+                    loc: lines.loc(enum_decl.span),
+                });
+            }
+            Statement::ImportDeclaration(import) => {
+                facts.imports.push(import_to_fact(import, lines));
+            }
+            Statement::ExportNamedDeclaration(ex) => {
+                handle_export_named(ex, lines, facts);
+            }
+            Statement::ExportDefaultDeclaration(ex) => {
+                handle_export_default(ex, lines, facts);
+            }
+            Statement::ExportAllDeclaration(ex) => {
+                let alias = ex.exported.as_ref().map(module_export_name);
+                facts.exports.push(Export {
+                    kind: ExportKind::ReExportAll {
+                        source: ex.source.value.to_string(),
+                        alias,
+                    },
+                    loc: lines.loc(ex.span),
+                });
+            }
+            Statement::TSExportAssignment(ex) => {
+                facts.exports.push(Export {
+                    kind: ExportKind::TypeScriptAssignment,
+                    loc: lines.loc(ex.span),
+                });
+            }
+            Statement::TSNamespaceExportDeclaration(ex) => {
+                facts.exports.push(Export {
+                    kind: ExportKind::TypeScriptNamespace {
+                        name: ex.id.name.to_string(),
+                    },
+                    loc: lines.loc(ex.span),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_export_named<'a>(
+        ex: &ExportNamedDeclaration<'a>,
+        lines: &LineIndex,
+        facts: &mut Facts,
+    ) {
+        if let Some(decl) = &ex.declaration {
+            let mut names = Vec::new();
+            match decl {
+                Declaration::FunctionDeclaration(func) => {
+                    if let Some(id) = &func.id {
+                        names.push(id.name.to_string());
+                    }
+                    facts.function_decls.push(FunctionDecl {
+                        name: func.id.as_ref().map(|id| id.name.to_string()),
+                        is_exported: true,
+                        is_async: func.r#async,
+                        loc: lines.loc(func.span),
+                    });
+                }
+                Declaration::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        names.push(id.name.to_string());
+                    }
+                    facts
+                        .class_decls
+                        .push(class_to_fact(class, true, lines));
+                }
+                Declaration::VariableDeclaration(var_decl) => {
+                    for declarator in &var_decl.declarations {
+                        if let Some(name) = binding_pattern_name(&declarator.id) {
+                            names.push(name.clone());
+                        }
+                        if let Some(Expression::ArrowFunctionExpression(arrow)) =
+                            declarator.init.as_ref()
+                        {
+                            facts.arrow_functions.push(ArrowFunctionDecl {
+                                binding_name: binding_pattern_name(&declarator.id),
+                                is_exported: true,
+                                is_async: arrow.r#async,
+                                loc: lines.loc(arrow.span),
+                            });
+                        }
+                    }
+                }
+                Declaration::TSInterfaceDeclaration(iface) => {
+                    names.push(iface.id.name.to_string());
+                    facts.interface_decls.push(InterfaceDecl {
+                        name: iface.id.name.to_string(),
+                        is_exported: true,
+                        loc: lines.loc(iface.span),
+                    });
+                }
+                Declaration::TSTypeAliasDeclaration(ta) => {
+                    names.push(ta.id.name.to_string());
+                    facts.type_alias_decls.push(TypeAliasDecl {
+                        name: ta.id.name.to_string(),
+                        is_exported: true,
+                        loc: lines.loc(ta.span),
+                    });
+                }
+                Declaration::TSEnumDeclaration(enum_decl) => {
+                    names.push(enum_decl.id.name.to_string());
+                    facts.enum_decls.push(EnumDecl {
+                        name: enum_decl.id.name.to_string(),
+                        is_exported: true,
+                        loc: lines.loc(enum_decl.span),
+                    });
+                }
+                _ => {}
+            }
+            facts.exports.push(Export {
+                kind: ExportKind::Named { names },
+                loc: lines.loc(ex.span),
+            });
+            return;
+        }
+
+        if let Some(source) = &ex.source {
+            let specifiers = ex
+                .specifiers
+                .iter()
+                .map(|s| ReExportSpecifier {
+                    local: module_export_name(&s.local),
+                    exported: module_export_name(&s.exported),
+                    is_type_only: matches!(s.export_kind, ImportOrExportKind::Type),
+                })
+                .collect();
+            facts.exports.push(Export {
+                kind: ExportKind::ReExportNamed {
+                    source: source.value.to_string(),
+                    specifiers,
+                },
+                loc: lines.loc(ex.span),
+            });
+        } else {
+            let names = ex
+                .specifiers
+                .iter()
+                .map(|s| module_export_name(&s.exported))
+                .collect();
+            facts.exports.push(Export {
+                kind: ExportKind::Named { names },
+                loc: lines.loc(ex.span),
+            });
+        }
+    }
+
+    fn handle_export_default<'a>(
+        ex: &ExportDefaultDeclaration<'a>,
+        lines: &LineIndex,
+        facts: &mut Facts,
+    ) {
+        let name = match &ex.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                facts.function_decls.push(FunctionDecl {
+                    name: func.id.as_ref().map(|id| id.name.to_string()),
+                    is_exported: true,
+                    is_async: func.r#async,
+                    loc: lines.loc(func.span),
+                });
+                func.id.as_ref().map(|id| id.name.to_string())
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                facts
+                    .class_decls
+                    .push(class_to_fact(class, true, lines));
+                class.id.as_ref().map(|id| id.name.to_string())
+            }
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+                facts.interface_decls.push(InterfaceDecl {
+                    name: iface.id.name.to_string(),
+                    is_exported: true,
+                    loc: lines.loc(iface.span),
+                });
+                Some(iface.id.name.to_string())
+            }
+            _ => None,
+        };
+        facts.exports.push(Export {
+            kind: ExportKind::Default { name },
+            loc: lines.loc(ex.span),
+        });
+    }
+
+    fn class_to_fact<'a>(
+        class: &Class<'a>,
+        is_exported: bool,
+        lines: &LineIndex,
+    ) -> ClassDecl {
+        let mut methods = Vec::new();
+        let mut ctor_count = 0u32;
+        for elem in &class.body.body {
+            if let ClassElement::MethodDefinition(method) = elem {
+                let name = property_key_name(&method.key).unwrap_or_else(|| "<computed>".into());
+                let kind = match method.kind {
+                    MethodDefinitionKind::Method => MethodKind::Method,
+                    MethodDefinitionKind::Constructor => MethodKind::Constructor,
+                    MethodDefinitionKind::Get => MethodKind::Get,
+                    MethodDefinitionKind::Set => MethodKind::Set,
+                };
+                if matches!(kind, MethodKind::Constructor) {
+                    ctor_count += 1;
+                }
+                methods.push(Method {
+                    name,
+                    is_static: method.r#static,
+                    kind,
+                    loc: lines.loc(method.span),
+                });
+            }
+        }
+        ClassDecl {
+            name: class.id.as_ref().map(|id| id.name.to_string()),
+            is_exported,
+            loc: lines.loc(class.span),
+            ctor_count,
+            methods,
+        }
+    }
+
+    fn import_to_fact<'a>(import: &ImportDeclaration<'a>, lines: &LineIndex) -> Import {
+        let mut has_default = false;
+        let mut has_namespace = false;
+        let mut named_imports = Vec::new();
+        if let Some(specifiers) = &import.specifiers {
+            for spec in specifiers {
+                match spec {
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                        has_default = true;
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                        has_namespace = true;
+                    }
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        named_imports.push(NamedImport {
+                            imported: module_export_name(&s.imported),
+                            local: s.local.name.to_string(),
+                            is_type_only: matches!(s.import_kind, ImportOrExportKind::Type),
+                        });
+                    }
+                }
+            }
+        }
+        Import {
+            specifier: import.source.value.to_string(),
+            is_type_only: matches!(import.import_kind, ImportOrExportKind::Type),
+            named_imports,
+            has_default,
+            has_namespace,
+            loc: lines.loc(import.span),
+        }
+    }
+
+    fn module_export_name<'a>(name: &ModuleExportName<'a>) -> String {
+        match name {
+            ModuleExportName::IdentifierName(id) => id.name.to_string(),
+            ModuleExportName::IdentifierReference(id) => id.name.to_string(),
+            ModuleExportName::StringLiteral(lit) => lit.value.to_string(),
+        }
+    }
+
+    fn property_key_name<'a>(key: &PropertyKey<'a>) -> Option<String> {
+        match key {
+            PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+            PropertyKey::PrivateIdentifier(id) => Some(format!("#{}", id.name)),
+            PropertyKey::StringLiteral(lit) => Some(lit.value.to_string()),
+            _ => None,
+        }
+    }
+
+    fn binding_pattern_name<'a>(pattern: &BindingPattern<'a>) -> Option<String> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+            _ => None,
+        }
+    }
+}
