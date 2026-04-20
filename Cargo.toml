@@ -9,7 +9,10 @@ license = "MIT OR Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
+bincode = { version = "2", features = ["serde"] }
 gix = { version = "0.81.0", features = ["blob-diff", "revision", "attributes"] }
+rusqlite = { version = "0.39.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.18"
 tracing = "0.1.44"
 
