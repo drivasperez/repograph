@@ -254,6 +254,80 @@ impl RepographModel {
             .map(|&idx| snap.files[idx].clone()))
     }
 
+    /// Walk every commit on `branch` and index each commit's tree: parse every supported
+    /// file's blob (through the content-addressed cache) and mark the commit complete.
+    ///
+    /// Commits already marked complete are skipped, so this is safe to restart after an
+    /// interruption.
+    // r[impl cache.resumable.commit-status]
+    // r[impl observe.structured-logging]
+    pub fn index_branch(
+        &self,
+        branch: &str,
+        mode: WalkMode,
+        mut progress: impl FnMut(IndexEvent),
+    ) -> Result<IndexStats, ModelError> {
+        let shas = self.revisions_on_branch(branch, mode)?;
+        let mut stats = IndexStats {
+            commits_visited: 0,
+            commits_indexed: 0,
+            blobs_parsed: 0,
+            blobs_cached: 0,
+        };
+        let total = shas.len();
+        for (i, sha) in shas.iter().enumerate() {
+            stats.commits_visited += 1;
+            tracing::info!(%sha, i, total, "indexing commit");
+            progress(IndexEvent::CommitStarted {
+                sha: sha.clone(),
+                index: i,
+                total,
+            });
+
+            {
+                let cache = self.cache.lock().unwrap();
+                if cache.is_commit_indexed(&hex_to_bytes(sha))? {
+                    progress(IndexEvent::CommitSkipped { sha: sha.clone() });
+                    continue;
+                }
+            }
+
+            let snap = self.snapshot(sha)?;
+            for row in &snap.files {
+                if !self
+                    .analyzer
+                    .supports_extension(extension_of(&row.path))
+                {
+                    continue;
+                }
+                // Populate the cache; we track a "parsed or cache-hit" counter.
+                let existing = {
+                    let cache = self.cache.lock().unwrap();
+                    cache.get_parsed_blob(row.blob_sha.as_slice(), self.analyzer_id)?
+                };
+                if existing.is_some() {
+                    stats.blobs_cached += 1;
+                    continue;
+                }
+                let _ = self.facts_for(&row.path, &row.blob_sha)?;
+                stats.blobs_parsed += 1;
+                progress(IndexEvent::BlobParsed {
+                    sha: row.blob_sha.to_hex().to_string(),
+                });
+            }
+            {
+                let mut cache = self.cache.lock().unwrap();
+                let tx = cache.begin_batch()?;
+                tx.mark_commit_indexed(&hex_to_bytes(sha))?;
+                tx.commit()?;
+            }
+            stats.commits_indexed += 1;
+            tracing::info!(%sha, "commit indexed");
+            progress(IndexEvent::CommitFinished { sha: sha.clone() });
+        }
+        Ok(stats)
+    }
+
     /// Resolve and memo-cache a revision snapshot by full SHA.
     pub fn snapshot(&self, sha: &str) -> Result<Arc<RevisionSnapshot>, ModelError> {
         if let Some(hit) = self.snapshots.lock().unwrap().get(sha) {
@@ -393,6 +467,47 @@ impl RepographModel {
         let arc = Arc::new(facts);
         self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
         Ok(arc)
+    }
+}
+
+/// Summary of an `index_branch` run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IndexStats {
+    pub commits_visited: usize,
+    pub commits_indexed: usize,
+    pub blobs_parsed: usize,
+    pub blobs_cached: usize,
+}
+
+/// Progress event emitted by [`RepographModel::index_branch`].
+// r[impl observe.progress-reporting]
+#[derive(Debug, Clone)]
+pub enum IndexEvent {
+    CommitStarted { sha: String, index: usize, total: usize },
+    CommitSkipped { sha: String },
+    BlobParsed { sha: String },
+    CommitFinished { sha: String },
+}
+
+fn hex_to_bytes(sha: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sha.len() / 2);
+    let bytes = sha.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = hex_digit(bytes[i]);
+        let lo = hex_digit(bytes[i + 1]);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
     }
 }
 
