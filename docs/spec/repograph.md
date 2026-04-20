@@ -1,0 +1,293 @@
+# Repograph Specification
+
+Repograph is a Rust library for querying information about a code repository across both file structure and git history. It exposes a Trustfall schema that treats time (git revisions) as a first-class navigation axis, so that queries like "what does this file look like at commit X" and "how has this function evolved" use the same machinery.
+
+This specification records the requirements the library commits to. Every requirement is annotated in source code (`r[impl id]`) and tests (`r[verify id]`). Every annotation is traceable back to a requirement here.
+
+## 1. Scope and Non-Goals
+
+r[scope.typescript-javascript]
+The library MUST extract code-structure facts from TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.d.ts`) and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) source files. Other languages are out of scope for v1.
+
+r[scope.git-repo-required]
+The library MUST operate on a git repository. Non-git directories are not supported.
+
+r[scope.read-only]
+The library MUST NOT write to the user's git repository. All persistence MUST go to a separate index directory (default: `.repograph/`).
+
+r[scope.library-first]
+The primary deliverable MUST be a Rust library crate. CLIs, servers, and dashboards are downstream consumers, not part of the library's public interface.
+
+## 2. Architecture
+
+### 2.1 Layering
+
+r[arch.layers]
+The crate MUST be organised into five layers, each with a stable internal interface that downstream layers depend on:
+
+> r[arch.layers.git]
+> `repograph::git` — a thin wrapper around gitoxide that exposes revisions, trees, blobs, and diffs. This layer MUST NOT depend on any other repograph layer.
+
+> r[arch.layers.cache]
+> `repograph::cache` — the SQLite-backed persistent index. Stores the content-addressed parse cache, per-commit indexing checkpoints, and optional pre-computed diff tables. This layer MUST NOT depend on `repograph::analysis` or `repograph::model`.
+
+> r[arch.layers.analysis]
+> `repograph::analysis` — language analyzers that turn a source blob into facts. Contains the `LanguageAnalyzer` trait and the oxc-based TypeScript implementation. This layer MUST NOT depend on `repograph::git` or `repograph::cache`; analyzers receive source bytes, nothing else.
+
+> r[arch.layers.model]
+> `repograph::model` — revision-scoped vertex types, stable vertex IDs, and the glue that joins git data and analysis facts. Depends on `git`, `cache`, and `analysis`.
+
+> r[arch.layers.trustfall]
+> `repograph::trustfall_adapter` — the Trustfall adapter and the `schema.graphql` SDL. Projects model data into the schema; contains no business logic.
+
+r[arch.no-cycles]
+The layer dependencies MUST form a DAG. CI MUST fail if a cycle is introduced.
+
+### 2.2 Error Handling
+
+r[arch.errors.typed]
+Each layer MUST expose a typed error enum (`thiserror`). Returning `anyhow::Error` from a public library function is forbidden — that's for application code.
+
+r[arch.errors.malformed-source]
+Malformed source files MUST NOT cause the indexer to crash. The indexer MUST record the error against the blob, continue, and surface the failure as a property on the relevant vertex.
+
+## 3. Git Layer
+
+### 3.1 Backend
+
+r[git.backend.gitoxide]
+The git backend MUST use `gix` (gitoxide). Shelling out to `git`, or using `git2`/libgit2, is forbidden in this layer.
+
+r[git.backend.read-only]
+The git backend MUST only use read-only gix APIs. No reference writes, no worktrees created, no packfile rewrites.
+
+### 3.2 Revision Model
+
+r[git.revision.identity]
+A revision MUST be identified by its full 20-byte git object ID. Short SHAs are a display concern and MUST be derived, never stored as keys.
+
+r[git.revision.walks]
+The library MUST support two walk modes: full DAG walk (all ancestors) and first-parent walk. The caller chooses per query.
+
+> r[git.revision.walks.api]
+> Walk modes are expressed as enum values (e.g. `WalkMode::FirstParent`, `WalkMode::FullDag`), never as booleans, to avoid call-site ambiguity.
+
+r[git.revision.range]
+Range walks MUST accept an inclusive `from` revision (or None for "root"), an inclusive `to` revision, and a walk mode. Output is sorted by committer timestamp descending, with topological ordering as tiebreak.
+
+### 3.3 Trees and Blobs
+
+r[git.tree.enumeration]
+Given a revision, the library MUST be able to enumerate all files in that revision's tree, yielding `(path, blob_sha, mode)` tuples. Symlinks and submodules MUST be reported but not followed.
+
+r[git.blob.read]
+Reading a blob MUST return its raw bytes without charset conversion. Callers decide encoding.
+
+### 3.4 Diffs and Rename Detection
+
+r[git.diff.two-point]
+The library MUST compute the set of file changes between two revisions, returning `FileChange` records with kind ∈ {added, modified, removed, renamed, copied}.
+
+r[git.diff.rename-detection]
+Rename and copy detection MUST be performed using gix's rewrite-detection machinery with a documented similarity threshold (default 50%). The threshold MUST be configurable per call.
+
+r[git.diff.rename-explicit]
+When a change is classified as `renamed` or `copied`, the `FileChange` record MUST include the pre-change path in `old_path`. For all other kinds, `old_path` MUST be `None`.
+
+r[git.diff.binary-flag]
+`FileChange` records MUST flag binary files. Line-count fields for binary files MUST be `None`, not zero.
+
+## 4. Parse Cache (SQLite)
+
+### 4.1 Storage Choice
+
+r[cache.backend.sqlite]
+The persistent index MUST be a single SQLite database file (default `.repograph/index.db`). Alternative backends (sled, redb, JSON) are explicitly rejected for v1.
+
+r[cache.sqlite.pragmas]
+On open, the database MUST be configured with `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and a non-trivial `mmap_size`. These are chosen for durability-vs-throughput at indexing scale.
+
+### 4.2 Schema and Migrations
+
+r[cache.schema.version-table]
+The database MUST contain a `_schema_version` table with exactly one row holding the current schema version as an integer.
+
+r[cache.schema.migrations-idempotent]
+Schema migrations MUST be idempotent: running migrations twice MUST be a no-op after the first. Migrations MUST be applied in a transaction.
+
+r[cache.schema.migrations-on-open]
+Opening a database whose version is older than the current library version MUST apply pending migrations before returning. Opening a database newer than the library version MUST return an error; repograph never silently downgrades.
+
+### 4.3 Content-Addressed Parse Cache
+
+r[cache.parsed-blobs.table]
+The `parsed_blobs` table MUST use `(blob_sha, analyzer_id)` as its primary key, where `analyzer_id` references the `analyzers` table. This makes parse results content-addressed and versioned.
+
+r[cache.parsed-blobs.facts-format]
+The `facts` column MUST store a binary serialization (not JSON). The on-disk format MUST be versioned via the `analyzer_id` → `(language, facts_format_version)` mapping so format changes can coexist with older cached data.
+
+r[cache.parsed-blobs.idempotent]
+Writing a parse result for an already-cached `(blob_sha, analyzer_id)` MUST be idempotent (insert-or-ignore). Re-parsing a blob that already has a cached result is not required.
+
+### 4.4 Resumability
+
+r[cache.resumable.checkpoints]
+The indexer MUST commit SQLite transactions at checkpoint boundaries, so that an interrupted indexing run loses at most the most recent uncommitted batch.
+
+r[cache.resumable.commit-status]
+The `indexed_commits` table MUST record, for each commit that the indexer has visited, whether its tree and diff have been fully processed. Restarting an indexing run MUST skip commits already marked complete.
+
+r[cache.resumable.no-partial-rows]
+It MUST NOT be possible for an interrupted run to leave a commit marked "complete" while some of its blobs are unparsed. This invariant MUST be enforced by the ordering of writes within a transaction.
+
+## 5. Analysis Layer
+
+### 5.1 Parser Choice
+
+r[analysis.parser.oxc]
+TypeScript and JavaScript source MUST be parsed with `oxc` (oxc_parser + oxc_ast). Alternative parsers (swc, tree-sitter, tsc-bridge) are explicitly rejected for v1.
+
+r[analysis.parser.version-recorded]
+The oxc version in use MUST be recorded in the `analyzers` table row that a cached parse result references, so that cache entries from a different parser version can be identified and (if needed) invalidated.
+
+### 5.2 Extracted Facts
+
+r[analysis.facts.function-decls]
+For each source file, the analyzer MUST extract every top-level function declaration with fields: name (Option<String>), is_exported, is_async, loc, start_line, end_line.
+
+r[analysis.facts.arrow-functions]
+For each source file, the analyzer MUST extract top-level arrow functions assigned to `const`/`let`/`var` bindings, with fields: binding_name (Option<String>), is_exported, loc.
+
+r[analysis.facts.class-decls]
+For each source file, the analyzer MUST extract class declarations with fields: name (Option<String>), is_exported, loc, ctor_count, and the list of methods.
+
+r[analysis.facts.methods]
+Class methods MUST be extracted with fields: name, is_static, kind ∈ {method, get, set, constructor}.
+
+r[analysis.facts.interface-decls]
+The analyzer MUST extract TypeScript `interface` declarations with fields: name, is_exported, loc.
+
+r[analysis.facts.type-aliases]
+The analyzer MUST extract TypeScript `type` alias declarations with fields: name, is_exported, loc.
+
+r[analysis.facts.enum-decls]
+The analyzer MUST extract TypeScript `enum` declarations with fields: name, is_exported, loc.
+
+r[analysis.facts.imports]
+The analyzer MUST extract import declarations with fields: specifier, is_type_only, named_imports, has_default, has_namespace.
+
+r[analysis.facts.exports]
+The analyzer MUST extract export declarations (`export`, `export default`, `export *`, `export { … } from …`) with enough detail to reconstruct the module's public API.
+
+r[analysis.facts.line-counts]
+The analyzer MUST record total lines, blank lines, and (for each declaration) start_line / end_line in 1-indexed line numbers.
+
+### 5.3 Failure Modes
+
+r[analysis.failure.parse-errors-captured]
+When oxc reports a parse error, the analyzer MUST return a `ParseOutcome::Failed { errors }` value rather than panicking. The indexer records this against the blob and moves on.
+
+r[analysis.failure.non-utf8]
+Non-UTF-8 source files MUST be reported as `ParseOutcome::NotUtf8` without attempting partial parses.
+
+## 6. Schema (Trustfall)
+
+### 6.1 Revision-Scoped Vertices
+
+r[schema.revision-scoped]
+Every vertex except `Revision` MUST exist in the context of exactly one revision. Navigating to a vertex implicitly fixes its revision; there is no "bare `File`" floating outside of time.
+
+r[schema.entry-points]
+The `RootSchemaQuery` MUST expose, at minimum: `Head`, `Revision(sha: String!)`, `Branch(name: String!)`, `RevisionsOnBranch(name: String!, firstParentOnly: Boolean)`, and `RevisionsInRange(from: String, to: String!, firstParentOnly: Boolean)`.
+
+r[schema.entry-points.head-shortcuts]
+The schema MAY expose `Root: Directory`, `Files: [File!]!`, and `Commits: [Revision!]!` as convenience shortcuts equivalent to navigating from `Head`.
+
+### 6.2 Vertex Types
+
+r[schema.revision.fields]
+The `Revision` vertex MUST expose: sha, shortSha (derived), authorName, authorEmail, authoredTs, committerTs, shortMessage, message, parents, firstParent, root (Directory), file(path) (File), files, changes ([FileChange]), addedFiles, modifiedFiles, removedFiles, renames.
+
+r[schema.directory.fields]
+The `Directory` vertex MUST expose: revision, name, relativePath, files (direct children), subdirectories, allFiles (recursive), parent (Directory, null for root).
+
+r[schema.file.fields]
+The `File` vertex MUST expose: revision, name, relativePath, blobSha, lines, bytes, content (nullable for binary), language, directory, plus the code-fact edges in §5.2 and the time-travel edges below.
+
+r[schema.file.time-travel]
+The `File` vertex MUST expose time-travel edges: `history: [FileChange]` (changes touching this file, reverse chronological), `atRevision(sha): File` (this file at a different revision, following renames), `firstRevision: Revision` (when the file was added), `latestChange: FileChange`.
+
+r[schema.file-change]
+The `FileChange` vertex MUST expose: kind, path, oldPath (null unless rename/copy), addedLines (null if binary), removedLines (null if binary), file (nullable if removed), previous (nullable if added), revision.
+
+r[schema.code-decls]
+The schema MUST expose vertex types for FunctionDecl, ArrowFunctionDecl, ClassDecl, Method, InterfaceDecl, TypeAliasDecl, EnumDecl, Import, Export. Each code-decl vertex MUST have a back-edge `file: File!` to its containing file.
+
+### 6.3 Schema Invariants
+
+r[schema.invariant.subfiles]
+For every `Directory`, `allFiles` MUST equal `files ∪ ⋃ subdirectories.allFiles`. No file is reachable from a directory unless it lives under that directory.
+
+r[schema.invariant.history-order]
+`File.history` MUST be returned in reverse-chronological order by committer timestamp, stable under topological tiebreak.
+
+r[schema.invariant.rename-old-path]
+For every `FileChange` with kind ∈ {renamed, copied}, `oldPath` MUST be non-null. For every other kind, `oldPath` MUST be null.
+
+r[schema.invariant.added-no-previous]
+For every `FileChange` with kind = `added`, the `previous` edge MUST resolve to null. For every other kind, `previous` MUST resolve to a file (or null if the parent revision had no such file, which indicates an inconsistency that MUST be reported).
+
+r[schema.invariant.blob-identity]
+Two `File` vertices with the same `blobSha` MUST return the same set of code-decl vertices (modulo vertex identity). This is what makes the content-addressed cache correct.
+
+## 7. Correctness Discipline
+
+### 7.1 Fixture Repositories
+
+r[correctness.fixtures.programmatic]
+Tests MUST construct fixture git repositories programmatically (not by checking in `.git` directories), so that commit SHAs are deterministic and the test is self-documenting.
+
+r[correctness.fixtures.coverage]
+The fixture suite MUST include at least one repository exercising each of: a file modification, a file rename (above and below the similarity threshold), a file copy, a file deletion, a merge commit, a binary file, a non-UTF-8 file, a malformed TypeScript file, a revert.
+
+### 7.2 Exact-Value Tests
+
+r[correctness.exact-values]
+Tests for analysis facts, diff records, and schema queries MUST assert exact expected values, not just non-emptiness or shape. Vague "assert the query returned something" tests are forbidden.
+
+### 7.3 Property and Invariant Tests
+
+r[correctness.invariants.tested]
+Every schema invariant in §6.3 MUST have at least one property-based test (via `proptest`) that generates queries against fixture repositories and asserts the invariant holds.
+
+r[correctness.no-order-assumptions]
+Tests MUST NOT depend on the order in which edges yield vertices, except where the schema explicitly guarantees an order (e.g. `File.history`).
+
+### 7.4 Differential Tests
+
+r[correctness.differential.git-ground-truth]
+For each fixture repository, there MUST be a differential test that computes the expected file set at a revision by shelling out to `git ls-tree` and asserts the trustfall query returns the same set. The library's own git layer MUST NOT be used as the ground truth.
+
+r[correctness.differential.analyzer-ground-truth]
+For each fixture TypeScript file, there MUST be a differential test that computes facts via a direct call to oxc (bypassing the cache) and asserts the facts returned via the trustfall schema match.
+
+### 7.5 Corpus Tests
+
+r[correctness.corpus.pinned]
+The test suite MUST include at least one "corpus" test that runs against a real-world TypeScript repository pinned by SHA, with snapshot assertions on a canonical set of queries. This catches semantic drift that unit tests miss.
+
+## 8. Observability
+
+r[observe.structured-logging]
+The indexer MUST emit structured log events (via `tracing`) at every major phase boundary (commit started, blob cached, commit committed), with enough detail to debug a stuck run without re-running.
+
+r[observe.progress-reporting]
+Long-running operations MUST expose a progress channel that callers can subscribe to. The library itself MUST NOT print to stdout/stderr.
+
+## 9. Public API Stability
+
+r[api.semver]
+The crate MUST follow SemVer. Schema changes that remove vertex types, fields, or edges are breaking and MUST bump the major version.
+
+r[api.schema-sdl-published]
+The trustfall schema SDL MUST be available at runtime (`repograph::schema_sdl() -> &'static str`) and MUST match the SDL used by the adapter at load time. CI MUST enforce this.

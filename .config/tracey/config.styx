@@ -1,0 +1,22 @@
+specs (
+    {
+        name repograph
+        include (docs/spec/**/*.md)
+        impls (
+            {
+                name rust
+                include (
+                    src/**/*.rs
+                )
+                exclude (target/**)
+            }
+            {
+                name tests
+                include (
+                    tests/**/*.rs
+                )
+                exclude (target/**)
+            }
+        )
+    }
+)

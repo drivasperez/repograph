@@ -1,0 +1,14 @@
+"""
+Repograph schema (placeholder).
+
+The real schema lands in Phase 3. This stub exists so that `schema_sdl()` has
+something to return and CI can enforce the presence of the SDL file from day one.
+"""
+schema {
+    query: RootSchemaQuery
+}
+
+type RootSchemaQuery {
+    """Phase 3 placeholder. Real entry points land alongside the adapter."""
+    Nothing: String
+}
