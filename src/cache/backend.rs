@@ -1,14 +1,14 @@
-//! SQLite-specific cache internals.
+//! DuckDB-specific cache internals.
 //!
-//! Bincode encoding of `Facts` and the raw SQL statements that read/write the persistent
-//! tables live here. Callers should never have to know whether the backend is SQLite,
-//! DuckDB, or something else — the public cache API (the [`CacheReader`] /
-//! [`CacheWriter`] traits in [`super`]) exposes only typed values.
+//! The raw SQL statements that read/write the persistent tables live here. Callers
+//! should never have to know whether the backend is DuckDB, SQLite, or something else —
+//! the public cache API (the [`CacheReader`] / [`CacheWriter`] traits in [`super`])
+//! exposes only typed values.
 //!
 //! [`CacheReader`]: super::CacheReader
 //! [`CacheWriter`]: super::CacheWriter
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use duckdb::{Connection, OptionalExt, Transaction, params};
 
 use crate::analysis::{
     ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
@@ -20,14 +20,14 @@ use super::{
     AnalyzerIdentity, CURRENT_SCHEMA_VERSION, CacheError, CachedFacts, RowSet, SqlRow, SqlValue,
 };
 
-// r[impl cache.sqlite.pragmas]
-pub(super) fn apply_pragmas(conn: &Connection, is_memory: bool) -> Result<(), CacheError> {
-    if !is_memory {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-    }
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "mmap_size", 64 * 1024 * 1024i64)?;
+// r[impl cache.duckdb.settings]
+pub(super) fn apply_pragmas(conn: &Connection, _is_memory: bool) -> Result<(), CacheError> {
+    // DuckDB's defaults are reasonable for our single-process analytical workload; we
+    // set `threads` relative to the host so concurrent queries see real parallelism.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as i64)
+        .unwrap_or(4);
+    conn.execute_batch(&format!("SET threads TO {threads}"))?;
     Ok(())
 }
 
@@ -81,8 +81,10 @@ pub(super) fn apply_migrations(conn: &Connection) -> Result<(), CacheError> {
 fn migration_0001_initial(tx: &Transaction<'_>) -> Result<(), CacheError> {
     tx.execute_batch(
         r#"
+        CREATE SEQUENCE analyzers_id_seq START 1;
+
         CREATE TABLE analyzers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id INTEGER PRIMARY KEY DEFAULT nextval('analyzers_id_seq'),
             language TEXT NOT NULL,
             parser_name TEXT NOT NULL,
             parser_version TEXT NOT NULL,
@@ -405,7 +407,7 @@ pub(super) fn write_facts_row(
         return Ok(());
     }
     conn.execute(
-        "INSERT INTO blob_analyses (blob_sha, analyzer_id, parse_status, language, total_lines, blank_lines, parse_error, analyzed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%s','now'))",
+        "INSERT INTO blob_analyses (blob_sha, analyzer_id, parse_status, language, total_lines, blank_lines, parse_error, analyzed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CAST(epoch(current_timestamp) AS BIGINT))",
         params![
             blob_sha,
             analyzer_id,
@@ -1068,29 +1070,59 @@ pub(super) fn set_schema_version_row(conn: &Connection, v: i64) -> Result<(), Ca
 // r[impl api.surfaces.sql-views]
 pub(super) fn query_row_set(conn: &Connection, sql: &str) -> Result<RowSet, CacheError> {
     let mut stmt = conn.prepare(sql)?;
+    let mut collected: Vec<SqlRow> = Vec::new();
+    let col_count;
+    {
+        // Rows borrows stmt mutably; execute first, then pull column names after
+        // dropping the Rows iterator.
+        let mut rows = stmt.query([])?;
+        col_count = rows
+            .as_ref()
+            .map(|r| r.column_count())
+            .unwrap_or(0);
+        while let Some(row) = rows.next()? {
+            let mut cols = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let value: duckdb::types::Value = row.get(i)?;
+                cols.push(duckdb_value_to_sql_value(value));
+            }
+            collected.push(SqlRow { columns: cols });
+        }
+    }
     let column_names: Vec<String> = stmt
         .column_names()
         .into_iter()
         .map(|s| s.to_string())
         .collect();
-    let col_count = column_names.len();
-    let rows: Vec<SqlRow> = stmt
-        .query_map([], |r| {
-            let mut cols = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let value: rusqlite::types::Value = r.get(i)?;
-                cols.push(match value {
-                    rusqlite::types::Value::Null => SqlValue::Null,
-                    rusqlite::types::Value::Integer(v) => SqlValue::Int(v),
-                    rusqlite::types::Value::Real(v) => SqlValue::Real(v),
-                    rusqlite::types::Value::Text(v) => SqlValue::Text(v),
-                    rusqlite::types::Value::Blob(v) => SqlValue::Blob(v),
-                });
-            }
-            Ok(SqlRow { columns: cols })
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(RowSet { column_names, rows })
+    Ok(RowSet {
+        column_names,
+        rows: collected,
+    })
+}
+
+fn duckdb_value_to_sql_value(value: duckdb::types::Value) -> SqlValue {
+    use duckdb::types::Value;
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Boolean(b) => SqlValue::Int(if b { 1 } else { 0 }),
+        Value::TinyInt(v) => SqlValue::Int(v as i64),
+        Value::SmallInt(v) => SqlValue::Int(v as i64),
+        Value::Int(v) => SqlValue::Int(v as i64),
+        Value::BigInt(v) => SqlValue::Int(v),
+        Value::HugeInt(v) => SqlValue::Int(v as i64),
+        Value::UTinyInt(v) => SqlValue::Int(v as i64),
+        Value::USmallInt(v) => SqlValue::Int(v as i64),
+        Value::UInt(v) => SqlValue::Int(v as i64),
+        Value::UBigInt(v) => SqlValue::Int(v as i64),
+        Value::Float(v) => SqlValue::Real(v as f64),
+        Value::Double(v) => SqlValue::Real(v),
+        Value::Text(v) => SqlValue::Text(v),
+        Value::Blob(v) => SqlValue::Blob(v),
+        // Everything else stringifies — callers who want rich typing should stick to
+        // well-defined query shapes; this is a defensive fallback, not an invitation to
+        // query Interval / Struct / List columns through the surface.
+        other => SqlValue::Text(format!("{other:?}")),
+    }
 }
 
 // -- Commit DAG -------------------------------------------------------------------------
@@ -1180,7 +1212,7 @@ pub(super) fn set_materialization_flag(
     kind: MaterializationKind,
 ) -> Result<(), CacheError> {
     conn.execute(
-        "INSERT INTO commit_materialization (sha, has_tree, has_diff, has_blob_coverage, materialized_at) VALUES (?1, 0, 0, 0, strftime('%s','now')) ON CONFLICT(sha) DO NOTHING",
+        "INSERT INTO commit_materialization (sha, has_tree, has_diff, has_blob_coverage, materialized_at) VALUES (?1, 0, 0, 0, CAST(epoch(current_timestamp) AS BIGINT)) ON CONFLICT(sha) DO NOTHING",
         params![sha],
     )?;
     let col = match kind {
@@ -1189,7 +1221,7 @@ pub(super) fn set_materialization_flag(
         MaterializationKind::BlobCoverage => "has_blob_coverage",
     };
     let sql = format!(
-        "UPDATE commit_materialization SET {col} = 1, materialized_at = strftime('%s','now') WHERE sha = ?1"
+        "UPDATE commit_materialization SET {col} = 1, materialized_at = CAST(epoch(current_timestamp) AS BIGINT) WHERE sha = ?1"
     );
     conn.execute(&sql, params![sha])?;
     Ok(())

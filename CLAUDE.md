@@ -10,7 +10,8 @@ The plan file is self-contained: it tells you what this project is, what's alrea
 ## Fast facts
 
 - Rust library (`src/lib.rs`). Public consumer is anything that wants to run Trustfall queries over TS repo history.
-- Single parser: **oxc**. Single git backend: **gix**. Single persistence: **SQLite**. These are locked in — see plan §2.
+- Single parser: **oxc**. Single git backend: **gix**. Single persistence: **DuckDB** (bundled) with normalized per-kind fact tables.
+- Two peer query surfaces: Trustfall (graph traversals) + `Cache::query(sql)` (analytical workloads over the same tables).
 - Source control is **jj**, not `git`. Read history with git if convenient; never commit or push with git.
 - Parameters that would be booleans become enums (user-wide preference, baked into several requirements).
 - Every feature gets a tracey annotation (`r[impl req.id]` in src/, `r[verify req.id]` in tests/). If you write code that doesn't correspond to a requirement, pause — either add the requirement or ask.

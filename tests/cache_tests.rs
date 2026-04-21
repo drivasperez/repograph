@@ -51,8 +51,6 @@ fn open_creates_schema_and_is_idempotent() {
             "interface_decls".into(),
             "methods".into(),
             "named_imports".into(),
-            // sqlite_sequence is auto-created because analyzers uses AUTOINCREMENT.
-            "sqlite_sequence".into(),
             "tree_listings".into(),
             "type_alias_decls".into(),
         ]
@@ -476,9 +474,9 @@ fn sql_query_returns_rows_against_normalized_tables() {
     tx.commit().unwrap();
 
     let rows = cache
-        .query("SELECT COUNT(*) FROM function_decls WHERE is_exported = 1")
+        .query("SELECT COUNT(*) AS n FROM function_decls WHERE is_exported = 1")
         .unwrap();
-    assert_eq!(rows.column_names, vec!["COUNT(*)".to_string()]);
+    assert_eq!(rows.column_names, vec!["n".to_string()]);
     assert_eq!(rows.rows.len(), 1);
     assert!(matches!(
         rows.rows[0].columns[0],

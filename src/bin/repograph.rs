@@ -221,7 +221,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
 }
 
 fn open_model(repo: &Path) -> Result<Arc<RepographModel>, String> {
-    let cache = repo.join(".repograph/index.db");
+    let cache = repo.join(".repograph/index.duckdb");
     RepographModel::open(repo, &cache)
         .map(Arc::new)
         .map_err(|e| e.to_string())

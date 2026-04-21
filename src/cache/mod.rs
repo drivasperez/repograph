@@ -1,27 +1,21 @@
 //! Persistent parse cache.
 //!
 //! The public API of this layer is two traits — [`CacheReader`] and [`CacheWriter`] —
-//! that hide the physical storage format. The v1 implementation is backed by SQLite with
-//! bincode-encoded fact blobs; callers never see bytes.
+//! that hide the physical storage format. The v1 implementation is backed by DuckDB
+//! with normalized per-kind fact tables; callers never see bytes or DuckDB types.
 //!
-//! The cache stores three kinds of data today:
-//!
-//! - Content-addressed parse facts keyed by `(blob_sha, analyzer_id)`.
-//! - A commit-completion marker table used by the indexer to skip already-indexed commits.
-//! - The `analyzers` table that versions entries so stale facts from older parsers are
-//!   invisible once the analyzer identity changes.
-//!
-//! Requirements covered: `arch.layers.cache`, `cache.backend.sqlite`, `cache.sqlite.pragmas`,
-//! `cache.schema.*`, `cache.parsed-blobs.*`, `cache.resumable.*`.
+//! Requirements covered: `arch.layers.cache`, `cache.backend.duckdb`,
+//! `cache.duckdb.settings`, `cache.schema.*`, `cache.blob-analyses.*`,
+//! `cache.facts.*`, `cache.lazy.*`, `cache.open.*`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::Connection;
+use duckdb::Connection;
 
 use crate::analysis::Facts;
 
-mod sqlite;
+mod backend;
 
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
@@ -36,8 +30,8 @@ pub const FACTS_FORMAT_VERSION: i64 = 1;
 // r[impl arch.errors.typed]
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("duckdb error: {0}")]
+    DuckDb(#[from] duckdb::Error),
     #[error("cache path error: {0}")]
     Io(#[from] std::io::Error),
     #[error("database schema version {found} is newer than supported version {supported}")]
@@ -227,12 +221,12 @@ pub trait CacheWriter: Send + Sync + std::fmt::Debug {
     ) -> Result<(), CacheError>;
 }
 
-/// Opened handle on a `.repograph/index.db` SQLite database.
+/// Opened handle on a `.repograph/index.duckdb` DuckDB database.
 ///
 /// `Cache` implements both [`CacheReader`] and [`CacheWriter`]. Interior mutability lets
 /// a single `Arc<Cache>` be shared by reads, writes, and future background fill tasks.
 // r[impl arch.layers.cache]
-// r[impl cache.backend.sqlite]
+// r[impl cache.backend.duckdb]
 #[derive(Debug)]
 pub struct Cache {
     conn: Mutex<Connection>,
@@ -248,8 +242,8 @@ impl Cache {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        sqlite::apply_pragmas(&conn, false)?;
-        sqlite::apply_migrations(&conn)?;
+        backend::apply_pragmas(&conn, false)?;
+        backend::apply_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -259,8 +253,8 @@ impl Cache {
     /// Open an in-memory cache. Used by tests only.
     pub fn open_in_memory() -> Result<Self, CacheError> {
         let conn = Connection::open_in_memory()?;
-        sqlite::apply_pragmas(&conn, true)?;
-        sqlite::apply_migrations(&conn)?;
+        backend::apply_pragmas(&conn, true)?;
+        backend::apply_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: PathBuf::from(":memory:"),
@@ -275,13 +269,13 @@ impl Cache {
     /// foreign key that `parsed_blobs.analyzer_id` references.
     pub fn register_analyzer(&self, identity: &AnalyzerIdentity) -> Result<i64, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::register_analyzer_row(&conn, identity)
+        backend::register_analyzer_row(&conn, identity)
     }
 
     /// Enumerate every table in the database (tests/debugging).
     pub fn list_tables(&self) -> Result<Vec<String>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::list_tables_row(&conn)
+        backend::list_tables_row(&conn)
     }
 
     /// Begin a batch transaction. Parse rows written through the returned
@@ -299,7 +293,7 @@ impl Cache {
     #[doc(hidden)]
     pub fn __set_schema_version(&self, v: i64) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::set_schema_version_row(&conn, v)
+        backend::set_schema_version_row(&conn, v)
     }
 
     /// Run a read-only SQL query against the cache's normalized tables.
@@ -316,7 +310,7 @@ impl Cache {
     // r[impl api.surfaces.sql-views]
     pub fn query(&self, sql: &str) -> Result<RowSet, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::query_row_set(&conn, sql)
+        backend::query_row_set(&conn, sql)
     }
 
     /// The DDL (CREATE TABLE statements) that describes the SQL-visible schema.
@@ -336,17 +330,17 @@ impl CacheReader for Cache {
         analyzer_id: i64,
     ) -> Result<Option<CachedFacts>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::read_facts_row(&conn, blob_sha, analyzer_id)
+        backend::read_facts_row(&conn, blob_sha, analyzer_id)
     }
 
     fn schema_version(&self) -> Result<i64, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::schema_version_row(&conn)
+        backend::schema_version_row(&conn)
     }
 
     fn commit_header(&self, sha: &[u8]) -> Result<Option<CommitHeader>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        let row = sqlite::commit_row(&conn, sha)?;
+        let row = backend::commit_row(&conn, sha)?;
         Ok(row.map(|r| CommitHeader {
             sha: r.sha,
             author_name: r.author_name,
@@ -359,7 +353,7 @@ impl CacheReader for Cache {
 
     fn commit_parents(&self, sha: &[u8]) -> Result<Vec<Vec<u8>>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::commit_parents_row(&conn, sha)
+        backend::commit_parents_row(&conn, sha)
     }
 
     fn materialization_flag(
@@ -368,12 +362,12 @@ impl CacheReader for Cache {
         kind: MaterializationKind,
     ) -> Result<bool, CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::materialization_flag(&conn, sha, kind.into())
+        backend::materialization_flag(&conn, sha, kind.into())
     }
 
     fn tree_rows(&self, commit_sha: &[u8]) -> Result<Vec<CachedTreeEntry>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        let rows = sqlite::tree_rows(&conn, commit_sha)?;
+        let rows = backend::tree_rows(&conn, commit_sha)?;
         Ok(rows
             .into_iter()
             .map(|r| CachedTreeEntry {
@@ -390,7 +384,7 @@ impl CacheReader for Cache {
         to_sha: &[u8],
     ) -> Result<Vec<CachedDiffRecord>, CacheError> {
         let conn = self.conn.lock().unwrap();
-        let rows = sqlite::diff_rows(&conn, from_sha, to_sha)?;
+        let rows = backend::diff_rows(&conn, from_sha, to_sha)?;
         Ok(rows
             .into_iter()
             .map(|r| CachedDiffRecord {
@@ -415,7 +409,7 @@ impl CacheWriter for Cache {
         parse_error: Option<&str>,
     ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::write_facts_row(&conn, blob_sha, analyzer_id, facts, parse_error)
+        backend::write_facts_row(&conn, blob_sha, analyzer_id, facts, parse_error)
     }
 
     fn set_materialization_flag(
@@ -424,7 +418,7 @@ impl CacheWriter for Cache {
         kind: MaterializationKind,
     ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::set_materialization_flag(&conn, sha, kind.into())
+        backend::set_materialization_flag(&conn, sha, kind.into())
     }
 
     fn upsert_commit(
@@ -433,9 +427,9 @@ impl CacheWriter for Cache {
         parents: &[Vec<u8>],
     ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::upsert_commit_row(
+        backend::upsert_commit_row(
             &conn,
-            &sqlite::CommitRow {
+            &backend::CommitRow {
                 sha: header.sha.clone(),
                 author_name: header.author_name.clone(),
                 author_email: header.author_email.clone(),
@@ -453,10 +447,10 @@ impl CacheWriter for Cache {
         entry: &CachedTreeEntry,
     ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::upsert_tree_row(
+        backend::upsert_tree_row(
             &conn,
             commit_sha,
-            &sqlite::TreeListingRow {
+            &backend::TreeListingRow {
                 path: entry.path.clone(),
                 blob_sha: entry.blob_sha.clone(),
                 mode: entry.mode,
@@ -471,11 +465,11 @@ impl CacheWriter for Cache {
         record: &CachedDiffRecord,
     ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::upsert_diff_row(
+        backend::upsert_diff_row(
             &conn,
             from_sha,
             to_sha,
-            &sqlite::DiffRecordRow {
+            &backend::DiffRecordRow {
                 path: record.path.clone(),
                 old_path: record.old_path.clone(),
                 kind: record.kind,
@@ -488,7 +482,7 @@ impl CacheWriter for Cache {
     }
 }
 
-impl From<MaterializationKind> for sqlite::MaterializationKind {
+impl From<MaterializationKind> for backend::MaterializationKind {
     fn from(k: MaterializationKind) -> Self {
         match k {
             MaterializationKind::Tree => Self::Tree,
@@ -527,7 +521,7 @@ impl<'c> IndexTransaction<'c> {
         facts: &Facts,
         parse_error: Option<&str>,
     ) -> Result<(), CacheError> {
-        sqlite::write_facts_row(&self.guard, blob_sha, analyzer_id, facts, parse_error)
+        backend::write_facts_row(&self.guard, blob_sha, analyzer_id, facts, parse_error)
     }
 
     // r[impl cache.lazy.commit-materialization-log]
@@ -536,7 +530,7 @@ impl<'c> IndexTransaction<'c> {
         sha: &[u8],
         kind: MaterializationKind,
     ) -> Result<(), CacheError> {
-        sqlite::set_materialization_flag(&self.guard, sha, kind.into())
+        backend::set_materialization_flag(&self.guard, sha, kind.into())
     }
 
     // r[impl cache.lazy.tree-listings-table]
@@ -545,10 +539,10 @@ impl<'c> IndexTransaction<'c> {
         commit_sha: &[u8],
         entry: &CachedTreeEntry,
     ) -> Result<(), CacheError> {
-        sqlite::upsert_tree_row(
+        backend::upsert_tree_row(
             &self.guard,
             commit_sha,
-            &sqlite::TreeListingRow {
+            &backend::TreeListingRow {
                 path: entry.path.clone(),
                 blob_sha: entry.blob_sha.clone(),
                 mode: entry.mode,
@@ -562,11 +556,11 @@ impl<'c> IndexTransaction<'c> {
         to_sha: &[u8],
         record: &CachedDiffRecord,
     ) -> Result<(), CacheError> {
-        sqlite::upsert_diff_row(
+        backend::upsert_diff_row(
             &self.guard,
             from_sha,
             to_sha,
-            &sqlite::DiffRecordRow {
+            &backend::DiffRecordRow {
                 path: record.path.clone(),
                 old_path: record.old_path.clone(),
                 kind: record.kind,

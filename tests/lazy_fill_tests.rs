@@ -4,7 +4,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use repograph::cache::{Cache, CacheReader, MaterializationKind};
+use repograph::cache::{CacheReader, MaterializationKind};
 use repograph::model::{RepographModel, WarmScope};
 
 use crate::support::fixture::FixtureRepo;
@@ -46,14 +46,12 @@ fn open_without_index_populates_commit_dag_and_queries() {
     let cache_path = db_path(f.path());
     let model = RepographModel::open(f.path(), &cache_path).unwrap();
     // Fresh open — no warm() call yet. The commit DAG was populated eagerly.
-    {
-        let cache = Cache::open(&cache_path).unwrap();
-        let header = cache
-            .commit_header(&hex_to_bytes(&sha))
-            .unwrap()
-            .expect("eager commit-DAG population left a row");
-        assert_eq!(header.author_email, "fixture@example.com");
-    }
+    let header = model
+        .cache_reader()
+        .commit_header(&hex_to_bytes(&sha))
+        .unwrap()
+        .expect("eager commit-DAG population left a row");
+    assert_eq!(header.author_email, "fixture@example.com");
 
     // Query without having called warm first.
     let snap = model.snapshot(&sha).unwrap();
@@ -74,26 +72,29 @@ fn snapshot_persists_tree_listing_on_first_call() {
     let model = RepographModel::open(f.path(), &cache_path).unwrap();
 
     // Before snapshot(), tree not materialized.
-    {
-        let cache = Cache::open(&cache_path).unwrap();
-        assert!(!cache
-            .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::Tree)
-            .unwrap());
-        assert!(cache.tree_rows(&hex_to_bytes(&sha)).unwrap().is_empty());
-    }
+    assert!(!model
+        .cache_reader()
+        .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::Tree)
+        .unwrap());
+    assert!(model
+        .cache_reader()
+        .tree_rows(&hex_to_bytes(&sha))
+        .unwrap()
+        .is_empty());
 
     let _ = model.snapshot(&sha).unwrap();
 
     // After snapshot(), tree is persisted and the materialization flag is set.
-    {
-        let cache = Cache::open(&cache_path).unwrap();
-        assert!(cache
-            .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::Tree)
-            .unwrap());
-        let rows = cache.tree_rows(&hex_to_bytes(&sha)).unwrap();
-        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["a.ts", "sub/b.ts"]);
-    }
+    assert!(model
+        .cache_reader()
+        .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::Tree)
+        .unwrap());
+    let rows = model
+        .cache_reader()
+        .tree_rows(&hex_to_bytes(&sha))
+        .unwrap();
+    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.ts", "sub/b.ts"]);
 }
 
 // r[verify cache.lazy.fill-transactional]
@@ -111,11 +112,11 @@ fn changes_at_persists_diff_records() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].path, "a.ts");
 
-    let cache = Cache::open(&cache_path).unwrap();
-    assert!(cache
+    let cr = model.cache_reader();
+    assert!(cr
         .materialization_flag(&hex_to_bytes(&c2), MaterializationKind::Diff)
         .unwrap());
-    let rows = cache
+    let rows = cr
         .diff_rows(Some(&hex_to_bytes(&c1)), &hex_to_bytes(&c2))
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -160,11 +161,11 @@ fn warm_head_is_optional_and_idempotent() {
     assert_eq!(stats2.commits_indexed, 0);
 
     // The materialization flags are set for the HEAD commit.
-    let cache = Cache::open(&cache_path).unwrap();
-    assert!(cache
+    let cr = model.cache_reader();
+    assert!(cr
         .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::Tree)
         .unwrap());
-    assert!(cache
+    assert!(cr
         .materialization_flag(&hex_to_bytes(&sha), MaterializationKind::BlobCoverage)
         .unwrap());
 }

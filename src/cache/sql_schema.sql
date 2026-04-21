@@ -4,8 +4,10 @@
 -- that a freshly-opened cache exposes exactly these tables and columns on its
 -- read-only SQL surface; a snapshot test pins this file to what the migrations create.
 
+CREATE SEQUENCE analyzers_id_seq START 1;
+
 CREATE TABLE analyzers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY DEFAULT nextval('analyzers_id_seq'),
     language TEXT NOT NULL,
     parser_name TEXT NOT NULL,
     parser_version TEXT NOT NULL,

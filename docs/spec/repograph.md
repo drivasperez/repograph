@@ -97,22 +97,15 @@ When a change is classified as `renamed` or `copied`, the `FileChange` record MU
 r[git.diff.binary-flag]
 `FileChange` records MUST flag binary files. Line-count fields for binary files MUST be `None`, not zero.
 
-## 4. Parse Cache
-
-> **Backend note:** the Phase A amendment mandates DuckDB as the analytical backend. The
-> v1 implementation currently ships with SQLite + normalized fact tables (this is the
-> "normalization half" of Phase A, landed as Pass 2 of `docs/execution-plan.md`). The
-> DuckDB swap is the remaining Phase A deliverable; see the execution plan for status.
-> Requirements below use the generic "persistent index MUST" phrasing so they hold under
-> either backend.
+## 4. Parse Cache (DuckDB)
 
 ### 4.1 Storage Choice
 
-r[cache.backend.sqlite]
-The persistent index MUST be a single SQLite database file (default `.repograph/index.db`). Alternative backends (sled, redb, JSON) are explicitly rejected for v1.
+r[cache.backend.duckdb]
+The persistent index MUST be a single DuckDB database file (default `.repograph/index.duckdb`). The backend is chosen because our workload is analytical-heavy (aggregations, percentiles, time-series rollups) on a single-repo scope, where columnar execution pays off. Alternative backends (SQLite, sled, Postgres, Parquet-only) are explicitly rejected for v1.
 
-r[cache.sqlite.pragmas]
-On open, the database MUST be configured with `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and a non-trivial `mmap_size`. These are chosen for durability-vs-throughput at indexing scale.
+r[cache.duckdb.settings]
+On open, the database MUST be configured with a `threads` value matched to the host core count and, for indexer connections, `access_mode = 'read_write'`. The indexer MUST NOT open the database in auto-commit mode; it MUST explicitly manage transactions around batched inserts.
 
 ### 4.1a Open Semantics
 
