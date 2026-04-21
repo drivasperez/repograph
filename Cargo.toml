@@ -9,5 +9,18 @@ license = "MIT OR Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
+bincode = { version = "2", features = ["serde"] }
+gix = { version = "0.81.0", features = ["blob-diff", "revision", "attributes"] }
+oxc_allocator = "0.127.0"
+oxc_ast = "0.127.0"
+oxc_parser = "0.127.0"
+oxc_span = "0.127.0"
+oxc_syntax = "0.127.0"
+rusqlite = { version = "0.39.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.18"
+tracing = "0.1.44"
+trustfall = "0.8.1"
 
 [dev-dependencies]
+tempfile = "3.27.0"
