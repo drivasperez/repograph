@@ -1,18 +1,20 @@
-//! Repograph: a Trustfall-based query layer over git history and TypeScript source code.
+//! Repograph: a Trustfall + SQL query layer over git history and TypeScript source code.
 //!
 //! # Layers
 //!
-//! The library is organised into five layers, each documented in its own module:
-//!
 //! - [`git`] — gitoxide-based read-only access to revisions, trees, blobs, and diffs.
-//! - [`cache`] — SQLite-backed content-addressed parse cache and resumable indexer state.
-//! - [`analysis`] — language analyzers (oxc-based TypeScript/JavaScript implementation).
-//! - [`model`] — revision-scoped vertex types and the glue that joins git data with analysis facts.
-//! - [`trustfall_adapter`] — the Trustfall adapter and published schema SDL.
+//! - [`cache`] — DuckDB-backed cache with normalized per-kind fact tables, behind
+//!   the [`cache::CacheReader`] / [`cache::CacheWriter`] traits.
+//! - [`analysis`] — language analyzers (oxc TypeScript/JavaScript implementation).
+//! - [`model`] — revision-scoped vertex types; lazy-fills snapshot/changes_at through
+//!   the cache; eager commit-DAG population on open.
+//! - [`trustfall_adapter`] — the Trustfall adapter and the `schema.graphql` SDL.
+//! - [`resolver`] — best-effort call-site resolution (pure function over `Facts`, with
+//!   a `QuerySession` memo).
+//! - [`fill_coalesce`] — synchronization primitive that coalesces concurrent lazy fills.
 //!
-//! The layering forms a DAG: `git`, `cache`, and `analysis` are leaves; `model` depends on all
-//! three; `trustfall_adapter` depends on `model`. See `docs/spec/repograph.md` for the binding
-//! requirements and invariants.
+//! See `docs/spec/repograph.md` for the binding requirements and `docs/plan.md` for
+//! the current plan of record.
 //!
 //! # Quick start
 //!
@@ -26,7 +28,7 @@
 //!
 //! let model = Arc::new(RepographModel::open(
 //!     Path::new("."),
-//!     Path::new(".repograph/index.db"),
+//!     Path::new(".repograph/index.duckdb"),
 //! )?);
 //!
 //! let rows = execute_query(

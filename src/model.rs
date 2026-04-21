@@ -91,7 +91,6 @@ impl FileRow {
 /// Top-level handle tying the three leaf layers together. Hold one of these for the life
 /// of a session — `Repository` is not cheap to open, and `Cache` owns a SQLite connection.
 // r[impl arch.layers.model]
-#[derive(Debug)]
 pub struct RepographModel {
     pub(crate) repo: Arc<Repository>,
     /// Concrete handle on the cache. Interior mutability lives inside `Cache`.
@@ -107,6 +106,43 @@ pub struct RepographModel {
     /// Coalesces concurrent lazy fills to one executor per key.
     // r[impl cache.lazy.coalescing]
     fill_coord: FillCoordinator,
+    /// Optional observer fired whenever a blob is parsed lazily during queries. The CLI
+    /// hangs a progress bar off this; library consumers can plug in their own.
+    #[allow(clippy::type_complexity)]
+    parse_progress: Mutex<Option<Arc<dyn Fn(ParseEvent) + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for RepographModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepographModel")
+            .field("repo", &self.repo)
+            .field("analyzer_id", &self.analyzer_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Events emitted during [`RepographModel::open_with_progress`]. The CLI renders a
+/// spinner off these; library consumers can plug in their own.
+#[derive(Debug, Clone)]
+pub enum OpenEvent {
+    /// The commit-DAG walk has started; `tip_count` is the number of refs being walked.
+    CommitDagStarted { tip_count: usize },
+    /// Emitted periodically during the walk. `seen` is the count of commits visited so
+    /// far (some of which may already have been cached, i.e. no-ops).
+    CommitDagProgress { seen: usize },
+    /// The walk is complete; `total` is the total commit count now in the cache.
+    CommitDagFinished { total: usize },
+}
+
+/// Events emitted by the blob-parse observer set via
+/// [`RepographModel::set_parse_progress`].
+#[derive(Debug, Clone)]
+pub enum ParseEvent {
+    /// A previously-unparsed blob is about to be parsed.
+    BlobParseStarted { blob_sha: String, path: String },
+    /// The parse completed (success or failure). Callers typically don't care about the
+    /// outcome here — the cache has the truth.
+    BlobParseFinished { blob_sha: String },
 }
 
 impl RepographModel {
@@ -145,42 +181,48 @@ impl RepographModel {
             facts_memo: Mutex::new(BTreeMap::new()),
             blob_memo: Mutex::new(BTreeMap::new()),
             fill_coord: FillCoordinator::new(),
+            parse_progress: Mutex::new(None),
         };
         model.populate_commit_dag()?;
         Ok(model)
     }
 
-    /// Walk every ref in the repo and populate the `commits` + `commit_parents` tables.
-    /// Idempotent: already-populated commits are no-ops thanks to `INSERT OR IGNORE`.
+    /// Walk HEAD + every local branch tip (`refs/heads/*`) and populate the
+    /// `commits` + `commit_parents` tables. Idempotent via `INSERT OR IGNORE`.
+    ///
+    /// The walk is **narrow by design** — only local branches and HEAD, not tags or
+    /// remote-tracking branches. A 50k-commit repo with hundreds of tags would
+    /// triple- or quadruple-count its history without the narrow scope. Commits reached
+    /// only via tags or remotes are hydrated lazily through [`Self::commit_meta`] on
+    /// first query.
+    ///
+    /// The whole walk runs in a single write transaction; without it, DuckDB
+    /// auto-commits each row and write traffic explodes (user-visible as "3 GB of disk
+    /// activity for a query that only touches HEAD").
     // r[impl cache.open.eager-commit-dag]
     fn populate_commit_dag(&self) -> Result<(), ModelError> {
         use std::collections::HashSet;
 
         let gix = self.repo.gix();
-        // Collect every ref's target commit.
         let mut tips: Vec<gix::ObjectId> = Vec::new();
-        let platform = gix
-            .references()
-            .map_err(|e| GitError::Walk(e.to_string()))?;
-        let mut iter = platform
-            .all()
-            .map_err(|e| GitError::Walk(e.to_string()))?;
-        while let Some(rref) = iter.next() {
-            let Ok(mut rref) = rref else { continue };
-            if let Ok(id) = rref.peel_to_id_in_place() {
-                let obj = gix
-                    .find_object(id.detach())
-                    .map_err(|e| GitError::Object(e.to_string()))?;
-                if let Ok(commit) = obj.peel_to_kind(gix::object::Kind::Commit) {
-                    tips.push(commit.id);
+        if let Ok(head) = gix.head_commit() {
+            tips.push(head.id);
+        }
+        if let Ok(platform) = gix.references() {
+            if let Ok(iter) = platform.prefixed("refs/heads/") {
+                for rref in iter {
+                    let Ok(mut rref) = rref else { continue };
+                    if let Ok(id) = rref.peel_to_id_in_place() {
+                        let obj = match gix.find_object(id.detach()) {
+                            Ok(o) => o,
+                            Err(_) => continue,
+                        };
+                        if let Ok(commit) = obj.peel_to_kind(gix::object::Kind::Commit) {
+                            tips.push(commit.id);
+                        }
+                    }
                 }
             }
-        }
-        // If no refs, fall back to HEAD.
-        if tips.is_empty()
-            && let Ok(head) = gix.head_commit()
-        {
-            tips.push(head.id);
         }
 
         if tips.is_empty() {
@@ -190,14 +232,17 @@ impl RepographModel {
         let mut visited: HashSet<gix::ObjectId> = HashSet::new();
         let mut stack: Vec<gix::ObjectId> = tips;
 
+        // One transaction spans the whole walk — dramatic write-volume reduction vs.
+        // the previous per-commit auto-commit path.
+        let tx = self.cache.begin_batch()?;
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
             }
-            // Skip work if the commit is already cached.
             let sha_bytes = id.as_slice().to_vec();
             if self.cache_reader.commit_header(&sha_bytes)?.is_some() {
-                // Still need to enqueue parents since they may not be cached.
+                // Already in cache: chase parents so we don't re-visit, but skip the
+                // insert.
                 let parents = self.cache_reader.commit_parents(&sha_bytes)?;
                 for p in parents {
                     if let Ok(oid) = gix::ObjectId::try_from(p.as_slice())
@@ -241,13 +286,14 @@ impl RepographModel {
                 commit.parent_ids().map(|p| p.detach()).collect();
             let parents_bytes: Vec<Vec<u8>> =
                 parent_ids.iter().map(|p| p.as_slice().to_vec()).collect();
-            self.cache.upsert_commit(&header, &parents_bytes)?;
+            tx.upsert_commit(&header, &parents_bytes)?;
             for p in parent_ids {
                 if !visited.contains(&p) {
                     stack.push(p);
                 }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 

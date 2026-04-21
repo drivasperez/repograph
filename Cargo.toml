@@ -16,6 +16,7 @@ oxc_parser = "0.127.0"
 oxc_span = "0.127.0"
 oxc_syntax = "0.127.0"
 duckdb = { version = "1.10502.0", features = ["bundled"] }
+indicatif = "0.18.0"
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.18"
 tracing = "0.1.44"

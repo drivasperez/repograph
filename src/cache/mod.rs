@@ -429,8 +429,21 @@ impl CacheWriter for Cache {
         facts: &Facts,
         parse_error: Option<&str>,
     ) -> Result<(), CacheError> {
+        // Fan-out INSERTs are batched into a single transaction — without this DuckDB
+        // auto-commits each row, producing 10-100 WAL entries per blob and dominating
+        // write traffic during a fresh query.
         let conn = self.conn.lock().unwrap();
-        backend::write_facts_row(&conn, blob_sha, analyzer_id, facts, parse_error)
+        conn.execute("BEGIN", [])?;
+        match backend::write_facts_row(&conn, blob_sha, analyzer_id, facts, parse_error) {
+            Ok(()) => {
+                conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
     }
 
     fn set_materialization_flag(
@@ -590,6 +603,26 @@ impl<'c> IndexTransaction<'c> {
                 blob_sha: record.blob_sha.clone(),
                 is_binary: record.is_binary,
             },
+        )
+    }
+
+    // r[impl cache.open.eager-commit-dag]
+    pub fn upsert_commit(
+        &self,
+        header: &CommitHeader,
+        parents: &[Vec<u8>],
+    ) -> Result<(), CacheError> {
+        backend::upsert_commit_row(
+            &self.guard,
+            &backend::CommitRow {
+                sha: header.sha.clone(),
+                author_name: header.author_name.clone(),
+                author_email: header.author_email.clone(),
+                authored_ts: header.authored_ts,
+                committer_ts: header.committer_ts,
+                message_raw: header.message_raw.clone(),
+            },
+            parents,
         )
     }
 

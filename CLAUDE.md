@@ -2,10 +2,16 @@
 
 **Before doing anything else, read these two files in order:**
 
-1. [`docs/plan.md`](docs/plan.md) — the implementation plan (phases, decisions already made, conventions, how to resume work).
+1. [`docs/plan.md`](docs/plan.md) — the current plan of record (post-amendments).
 2. [`docs/spec/repograph.md`](docs/spec/repograph.md) — the authoritative list of requirements this library commits to.
 
 The plan file is self-contained: it tells you what this project is, what's already decided, what's currently implemented, and what the next phase is. Do not skip it.
+
+Historical context (read only if you need to reconstruct intent):
+- [`docs/execution-plan.md`](docs/execution-plan.md) — the four-pass reconciliation plan that drove the last major change.
+- [`docs/history/plan-v1.md`](docs/history/plan-v1.md) — the original plan before amendments.
+- [`docs/history/plan-amendments.md`](docs/history/plan-amendments.md) — the amendment write-up that became the Phases Pre-A/A/B/C work.
+- [`docs/design-notes/`](docs/design-notes/) — deep dives on individual choices (lazy indexing, storage evolution, callslice port, downstream tooling).
 
 ## Fast facts
 
