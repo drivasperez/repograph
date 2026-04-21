@@ -15,7 +15,9 @@ use crate::analysis::{
     InterfaceDecl, Loc, Method, MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
 };
 
-use super::{AnalyzerIdentity, CURRENT_SCHEMA_VERSION, CacheError, CachedFacts};
+use super::{
+    AnalyzerIdentity, CURRENT_SCHEMA_VERSION, CacheError, CachedFacts, RowSet, SqlRow, SqlValue,
+};
 
 // r[impl cache.sqlite.pragmas]
 pub(super) fn apply_pragmas(conn: &Connection, is_memory: bool) -> Result<(), CacheError> {
@@ -1002,6 +1004,34 @@ pub(super) fn list_tables_row(conn: &Connection) -> Result<Vec<String>, CacheErr
 pub(super) fn set_schema_version_row(conn: &Connection, v: i64) -> Result<(), CacheError> {
     conn.execute("UPDATE _schema_version SET version = ?1", [v])?;
     Ok(())
+}
+
+// r[impl api.surfaces.sql-views]
+pub(super) fn query_row_set(conn: &Connection, sql: &str) -> Result<RowSet, CacheError> {
+    let mut stmt = conn.prepare(sql)?;
+    let column_names: Vec<String> = stmt
+        .column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    let col_count = column_names.len();
+    let rows: Vec<SqlRow> = stmt
+        .query_map([], |r| {
+            let mut cols = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let value: rusqlite::types::Value = r.get(i)?;
+                cols.push(match value {
+                    rusqlite::types::Value::Null => SqlValue::Null,
+                    rusqlite::types::Value::Integer(v) => SqlValue::Int(v),
+                    rusqlite::types::Value::Real(v) => SqlValue::Real(v),
+                    rusqlite::types::Value::Text(v) => SqlValue::Text(v),
+                    rusqlite::types::Value::Blob(v) => SqlValue::Blob(v),
+                });
+            }
+            Ok(SqlRow { columns: cols })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(RowSet { column_names, rows })
 }
 
 // -- Commit DAG -------------------------------------------------------------------------

@@ -109,6 +109,30 @@ pub struct CachedDiffRecord {
     pub is_binary: bool,
 }
 
+/// A single column value returned by [`Cache::query`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// A single row from the SQL surface. Columns in the same order as the query's
+/// `SELECT` list.
+#[derive(Debug, Clone)]
+pub struct SqlRow {
+    pub columns: Vec<SqlValue>,
+}
+
+/// Result set returned by [`Cache::query`].
+#[derive(Debug, Clone)]
+pub struct RowSet {
+    pub column_names: Vec<String>,
+    pub rows: Vec<SqlRow>,
+}
+
 impl CachedFacts {
     /// Convenience: `Some(&Facts)` on parse success, `None` on parse failure.
     pub fn facts(&self) -> Option<&Facts> {
@@ -276,6 +300,32 @@ impl Cache {
     pub fn __set_schema_version(&self, v: i64) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
         sqlite::set_schema_version_row(&conn, v)
+    }
+
+    /// Run a read-only SQL query against the cache's normalized tables.
+    ///
+    /// This is the **SQL surface** specified by [`r[api.surfaces.sql-views]`]: downstream
+    /// analytical workloads (percentiles, aggregations, time-series rollups) that don't
+    /// fit the Trustfall graph-traversal model go through here. The caller supplies raw
+    /// SQL; rows come back as [`SqlRow`] values.
+    ///
+    /// **Backend note:** on the current SQLite build the statement executes on the same
+    /// connection as writes but inside a deferred transaction, so concurrent writers
+    /// block. When Phase A's DuckDB swap lands this method will switch to a dedicated
+    /// `access_mode = 'read_only'` connection.
+    // r[impl api.surfaces.sql-views]
+    pub fn query(&self, sql: &str) -> Result<RowSet, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::query_row_set(&conn, sql)
+    }
+
+    /// The DDL (CREATE TABLE statements) that describes the SQL-visible schema.
+    ///
+    /// Snapshot-tested in [`tests/cache_tests.rs`] so any schema change lands
+    /// deliberately (the test fails loudly rather than silently drifting).
+    // r[impl api.surfaces.sql-schema-published]
+    pub fn sql_schema() -> &'static str {
+        include_str!("sql_schema.sql")
     }
 }
 

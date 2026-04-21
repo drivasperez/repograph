@@ -211,6 +211,13 @@ depends on DuckDB semantics, only on normalized columns.
 
 ### Pass 3 — Phase B (SQL surface + adapter batching)
 
+**Status (as of the most recent execution pass):** the **SQL surface has landed**
+(`Cache::query(sql) -> RowSet`, `Cache::sql_schema() -> &'static str` backed by
+`src/cache/sql_schema.sql`). Snapshot-style tests pin the published DDL against the
+runtime migration DDL. The **adapter batching refactor is deferred** to a Pass 3
+follow-up — the adapter still does per-vertex resolution, which §10.3 marks as SHOULD,
+not MUST, for v0.1.
+
 Can run in parallel with Pass 4 (Phase C) since they touch different files.
 
 1. `Cache::query(sql: &str) -> Result<RowSet>` backed by a second

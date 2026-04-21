@@ -260,7 +260,7 @@ r[schema.revision-scoped]
 Every vertex except `Revision` MUST exist in the context of exactly one revision. Navigating to a vertex implicitly fixes its revision; there is no "bare `File`" floating outside of time.
 
 r[schema.entry-points]
-The `RootSchemaQuery` MUST expose, at minimum: `Head`, `Revision(sha: String!)`, `Branch(name: String!)`, `RevisionsOnBranch(name: String!, firstParentOnly: Boolean)`, and `RevisionsInRange(from: String, to: String!, firstParentOnly: Boolean)`.
+The `RootSchemaQuery` MUST expose, at minimum: `Head`, `Revision(sha: String!)`, `Branch(name: String!)`, `RevisionsOnBranch(name: String!, walkMode: String)`, and `RevisionsInRange(from: String, to: String!, walkMode: String)`. The `walkMode` parameter accepts the string values `"FULL_DAG"` (default) or `"FIRST_PARENT"`; a true GraphQL enum would be preferable but is not supported by Trustfall 0.8.
 
 r[schema.entry-points.head-shortcuts]
 The schema MAY expose `Root: Directory`, `Files: [File!]!`, and `Commits: [Revision!]!` as convenience shortcuts equivalent to navigating from `Head`.
@@ -353,3 +353,40 @@ The crate MUST follow SemVer. Schema changes that remove vertex types, fields, o
 
 r[api.schema-sdl-published]
 The trustfall schema SDL MUST be available at runtime (`repograph::schema_sdl() -> &'static str`) and MUST match the SDL used by the adapter at load time. CI MUST enforce this.
+
+## 10. API Surfaces
+
+Repograph exposes two query surfaces over the same cache: a Trustfall-based graph-traversal API for shape-based queries, and a read-only SQL view layer for analytical queries. Neither is derived from the other; they are peers.
+
+### 10.1 Trustfall Surface Scope
+
+r[api.surfaces.trustfall-scope]
+The Trustfall schema MUST expose properties and edges that naturally traverse the repository graph. It MUST NOT expose properties whose resolution requires non-trivial aggregation (percentiles, window functions, GROUP BY TOP-N). Such queries belong on the SQL surface.
+
+r[api.surfaces.trustfall-materialization]
+Summary properties (e.g. `Directory.fileCount`, `File.lineCount`) MAY appear on the Trustfall surface only if they are materialized by the indexer as columns, or resolvable via a single aggregation query with bounded cost. Dynamic-cost properties are forbidden.
+
+### 10.2 SQL View Surface
+
+r[api.surfaces.sql-views]
+The library MUST expose a read-only SQL query API (`Cache::query(sql: &str) -> Result<RowSet>`) for analytical workloads. The implementation MUST NOT permit writes via this API; write-capable statements (`INSERT`, `UPDATE`, `DELETE`, DDL) are a SHOULD-reject today and MUST be rejected once the DuckDB swap lands (`access_mode = 'read_only'`).
+
+r[api.surfaces.sql-schema-public]
+The set and schema of tables exposed to the SQL surface is part of the public API and MUST be versioned under the same SemVer contract as the Trustfall schema. Removing a column or changing its type is a breaking change.
+
+r[api.surfaces.sql-schema-published]
+The library MUST expose `Cache::sql_schema() -> &'static str` returning the full DDL (CREATE TABLE statements) for the SQL-visible tables. CI MUST enforce that this DDL covers every runtime table.
+
+### 10.3 Adapter Batching Discipline
+
+r[api.adapter.batching]
+Every `Adapter::resolve_property` and `Adapter::resolve_neighbors` implementation SHOULD issue at most one SQL query per call (not per input vertex). Implementations MAY do per-vertex work today (v0.1 ships with per-vertex resolution) but MUST be refactored before a 1.0 release.
+
+r[api.adapter.prepared-statements]
+Prepared statement handles SHOULD be cached per-adapter-session. Repeated edge traversals within a single Trustfall query SHOULD reuse prepared statements rather than re-parse.
+
+r[api.adapter.filter-pushdown]
+When a `@filter` directive maps to a SQL predicate expressible on an edge-resolution query (e.g. `is_exported = true`), implementations SHOULD push the filter into the WHERE clause rather than fetch all candidates and filter in Rust.
+
+r[api.adapter.roundtrip-bound]
+For every supported Trustfall query shape, the number of SQL round trips SHOULD be bounded by the depth of the query, not by the total vertex count. A CI test SHOULD enforce this on a representative fixture-repo suite. (v0.1 notes: full batching + CI bound are deferred to a Pass 3 follow-up; the SQL surface + published DDL are in place so downstream consumers can proceed.)

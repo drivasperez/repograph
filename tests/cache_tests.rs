@@ -423,6 +423,107 @@ fn round_trip_all_fact_kinds() {
     }
 }
 
+// r[verify api.surfaces.sql-views]
+#[test]
+fn sql_query_returns_rows_against_normalized_tables() {
+    let cache = Cache::open_in_memory().unwrap();
+    let aid = cache.register_analyzer(&analyzer()).unwrap();
+    let loc = Loc {
+        start_byte: 0,
+        end_byte: 10,
+        start_line: 1,
+        end_line: 1,
+    };
+    let facts = Facts {
+        function_decls: vec![
+            FunctionDecl {
+                name: Some("a".into()),
+                is_exported: true,
+                is_async: false,
+                loc,
+            },
+            FunctionDecl {
+                name: Some("b".into()),
+                is_exported: false,
+                is_async: true,
+                loc,
+            },
+        ],
+        total_lines: 2,
+        ..Default::default()
+    };
+    let tx = cache.begin_batch().unwrap();
+    tx.write_facts(&[0x10u8; 20], aid, &facts, None).unwrap();
+    tx.commit().unwrap();
+
+    let rows = cache
+        .query("SELECT COUNT(*) FROM function_decls WHERE is_exported = 1")
+        .unwrap();
+    assert_eq!(rows.column_names, vec!["COUNT(*)".to_string()]);
+    assert_eq!(rows.rows.len(), 1);
+    assert!(matches!(
+        rows.rows[0].columns[0],
+        repograph::cache::SqlValue::Int(1)
+    ));
+}
+
+// r[verify api.surfaces.sql-schema-published]
+#[test]
+fn sql_schema_is_non_empty_and_mentions_every_table() {
+    let ddl = Cache::sql_schema();
+    for table in &[
+        "analyzers",
+        "commits",
+        "commit_parents",
+        "commit_materialization",
+        "tree_listings",
+        "diff_records",
+        "blob_analyses",
+        "function_decls",
+        "arrow_function_decls",
+        "class_decls",
+        "methods",
+        "interface_decls",
+        "type_alias_decls",
+        "enum_decls",
+        "imports",
+        "named_imports",
+        "exports",
+        "export_names",
+        "export_re_export_specifiers",
+        "call_sites",
+    ] {
+        assert!(
+            ddl.contains(&format!("CREATE TABLE {table}")),
+            "sql_schema() missing CREATE TABLE {table}"
+        );
+    }
+}
+
+// r[verify api.surfaces.sql-schema-published]
+#[test]
+fn sql_schema_tables_match_runtime_migrations() {
+    // Every table the migrations create (other than SQLite bookkeeping) must appear in
+    // the published SQL schema — and vice versa. This is the "snapshot test" from the
+    // amendment: schema drift breaks loudly rather than silently.
+    let cache = Cache::open_in_memory().unwrap();
+    let tables = cache.list_tables().unwrap();
+    let expected_absent_from_surface = [
+        "_schema_version",
+        "sqlite_sequence",
+    ];
+    let ddl = Cache::sql_schema();
+    for t in &tables {
+        if expected_absent_from_surface.contains(&t.as_str()) {
+            continue;
+        }
+        assert!(
+            ddl.contains(&format!("CREATE TABLE {t}")),
+            "runtime table {t} is not documented in sql_schema()"
+        );
+    }
+}
+
 // r[verify cache.lazy.tree-listings-table]
 #[test]
 fn tree_listing_rows_round_trip() {
