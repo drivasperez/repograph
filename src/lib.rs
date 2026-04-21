@@ -46,6 +46,7 @@
 
 pub mod analysis;
 pub mod cache;
+pub mod fill_coalesce;
 pub mod git;
 pub mod model;
 pub mod trustfall_adapter;

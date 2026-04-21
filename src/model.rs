@@ -15,9 +15,11 @@ use gix::ObjectId;
 
 use crate::analysis::{Facts, LanguageAnalyzer, OxcAnalyzer, ParseOutcome};
 use crate::cache::{
-    AnalyzerIdentity, Cache, CacheReader, CacheWriter, CachedFacts, FACTS_FORMAT_VERSION,
+    AnalyzerIdentity, Cache, CacheReader, CacheWriter, CachedDiffRecord, CachedFacts,
+    CachedTreeEntry, CommitHeader, FACTS_FORMAT_VERSION, MaterializationKind,
 };
-use crate::git::{FileChange, GitError, Repository, Revision, TreeEntry, WalkMode};
+use crate::fill_coalesce::{FillCoordinator, FillKey};
+use crate::git::{ChangeKind, FileChange, FileMode, GitError, Repository, Revision, TreeEntry, WalkMode};
 
 /// Errors emitted by the model layer.
 // r[impl arch.errors.typed]
@@ -102,6 +104,9 @@ pub struct RepographModel {
     snapshots: Mutex<BTreeMap<String, Arc<RevisionSnapshot>>>,
     facts_memo: Mutex<BTreeMap<ObjectId, Arc<Option<Facts>>>>,
     blob_memo: Mutex<BTreeMap<ObjectId, Arc<Vec<u8>>>>,
+    /// Coalesces concurrent lazy fills to one executor per key.
+    // r[impl cache.lazy.coalescing]
+    fill_coord: FillCoordinator,
 }
 
 impl RepographModel {
@@ -130,7 +135,7 @@ impl RepographModel {
         })?;
         let cache = Arc::new(cache);
         let cache_reader: Arc<dyn CacheReader + Send + Sync> = cache.clone();
-        Ok(Self {
+        let model = Self {
             repo: Arc::new(repo),
             cache,
             cache_reader,
@@ -139,7 +144,111 @@ impl RepographModel {
             snapshots: Mutex::new(BTreeMap::new()),
             facts_memo: Mutex::new(BTreeMap::new()),
             blob_memo: Mutex::new(BTreeMap::new()),
-        })
+            fill_coord: FillCoordinator::new(),
+        };
+        model.populate_commit_dag()?;
+        Ok(model)
+    }
+
+    /// Walk every ref in the repo and populate the `commits` + `commit_parents` tables.
+    /// Idempotent: already-populated commits are no-ops thanks to `INSERT OR IGNORE`.
+    // r[impl cache.open.eager-commit-dag]
+    fn populate_commit_dag(&self) -> Result<(), ModelError> {
+        use std::collections::HashSet;
+
+        let gix = self.repo.gix();
+        // Collect every ref's target commit.
+        let mut tips: Vec<gix::ObjectId> = Vec::new();
+        let platform = gix
+            .references()
+            .map_err(|e| GitError::Walk(e.to_string()))?;
+        let mut iter = platform
+            .all()
+            .map_err(|e| GitError::Walk(e.to_string()))?;
+        while let Some(rref) = iter.next() {
+            let Ok(mut rref) = rref else { continue };
+            if let Ok(id) = rref.peel_to_id_in_place() {
+                let obj = gix
+                    .find_object(id.detach())
+                    .map_err(|e| GitError::Object(e.to_string()))?;
+                if let Ok(commit) = obj.peel_to_kind(gix::object::Kind::Commit) {
+                    tips.push(commit.id);
+                }
+            }
+        }
+        // If no refs, fall back to HEAD.
+        if tips.is_empty()
+            && let Ok(head) = gix.head_commit()
+        {
+            tips.push(head.id);
+        }
+
+        if tips.is_empty() {
+            return Ok(());
+        }
+
+        let mut visited: HashSet<gix::ObjectId> = HashSet::new();
+        let mut stack: Vec<gix::ObjectId> = tips;
+
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            // Skip work if the commit is already cached.
+            let sha_bytes = id.as_slice().to_vec();
+            if self.cache_reader.commit_header(&sha_bytes)?.is_some() {
+                // Still need to enqueue parents since they may not be cached.
+                let parents = self.cache_reader.commit_parents(&sha_bytes)?;
+                for p in parents {
+                    if let Ok(oid) = gix::ObjectId::try_from(p.as_slice())
+                        && !visited.contains(&oid)
+                    {
+                        stack.push(oid);
+                    }
+                }
+                continue;
+            }
+            let commit = gix
+                .find_commit(id)
+                .map_err(|e| GitError::Object(e.to_string()))?;
+            let author = commit
+                .author()
+                .map_err(|e| GitError::Object(e.to_string()))?;
+            let committer = commit
+                .committer()
+                .map_err(|e| GitError::Object(e.to_string()))?;
+            let authored_ts = author
+                .time()
+                .map_err(|e| GitError::Object(e.to_string()))?
+                .seconds;
+            let committer_ts = committer
+                .time()
+                .map_err(|e| GitError::Object(e.to_string()))?
+                .seconds;
+            let message_raw = commit
+                .message_raw()
+                .map_err(|e| GitError::Object(e.to_string()))?
+                .to_vec();
+            let header = CommitHeader {
+                sha: sha_bytes,
+                author_name: author.name.to_string(),
+                author_email: author.email.to_string(),
+                authored_ts,
+                committer_ts,
+                message_raw,
+            };
+            let parent_ids: Vec<gix::ObjectId> =
+                commit.parent_ids().map(|p| p.detach()).collect();
+            let parents_bytes: Vec<Vec<u8>> =
+                parent_ids.iter().map(|p| p.as_slice().to_vec()).collect();
+            self.cache.upsert_commit(&header, &parents_bytes)?;
+            for p in parent_ids {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Trait-dispatched read access to the cache. Downstream layers prefer this over the
@@ -156,13 +265,22 @@ impl RepographModel {
         Ok(self.repo.head()?.sha())
     }
 
-    /// Commit parents of `sha`, in the order git records them. Empty for the initial commit.
+    /// Commit parents of `sha`, in the order git records them. Empty for the initial
+    /// commit. Reads from the cached DAG when possible.
     // r[impl schema.revision.fields]
+    // r[impl cache.open.eager-commit-dag]
     pub fn parents_of(&self, sha: &str) -> Result<Vec<String>, ModelError> {
+        let sha_bytes = hex_to_bytes(sha);
+        let cached = self.cache_reader.commit_parents(&sha_bytes)?;
+        if !cached.is_empty() || self.cache_reader.commit_header(&sha_bytes)?.is_some() {
+            return Ok(cached.into_iter().map(|p| hex_from_bytes(&p)).collect());
+        }
+        // Commit not seen by eager-populate; fall back to gix and cache the result.
         let rev = self
             .repo
             .revision(sha)
             .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
+        let _ = self.commit_meta(sha, &sha_bytes)?;
         let commit = self
             .repo
             .gix()
@@ -176,50 +294,122 @@ impl RepographModel {
     }
 
     /// Compute the file changes introduced by `sha` compared to its first parent. For the
-    /// initial commit, every tree entry appears as an `Added` change.
+    /// initial commit, every tree entry appears as an `Added` change. Persists results
+    /// into `diff_records` on miss.
+    // r[impl cache.lazy.fill-transactional]
     pub fn changes_at(
         &self,
         sha: &str,
     ) -> Result<(Option<String>, Vec<FileChange>), ModelError> {
-        let rev = self
-            .repo
-            .revision(sha)
-            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
         let parents = self.parents_of(sha)?;
-        if parents.is_empty() {
-            // Initial commit: every file is "added".
-            let entries = self.repo.list_tree(&rev)?;
-            let mut out = Vec::new();
-            for entry in entries {
-                let bytes = self.blob_bytes(&entry.blob_sha)?;
-                let is_binary = crate::git::is_binary_bytes(&bytes);
-                let (added, removed) = if is_binary {
-                    (None, None)
-                } else {
-                    let lines = count_lines_bytes(&bytes);
-                    (Some(lines), Some(0))
-                };
-                out.push(FileChange {
-                    kind: crate::git::ChangeKind::Added,
-                    path: entry.path,
-                    old_path: None,
-                    added_lines: added,
-                    removed_lines: removed,
-                    blob_sha: Some(entry.blob_sha),
-                    is_binary,
-                });
-            }
-            out.sort_by(|a, b| a.path.cmp(&b.path));
-            return Ok((None, out));
+        let to_bytes = hex_to_bytes(sha);
+        let parent_sha = parents.first().cloned();
+        let from_bytes = parent_sha.as_ref().map(|p| hex_to_bytes(p));
+
+        if self
+            .cache_reader
+            .materialization_flag(&to_bytes, MaterializationKind::Diff)?
+        {
+            let rows = self
+                .cache_reader
+                .diff_rows(from_bytes.as_deref(), &to_bytes)?;
+            return Ok((parent_sha, rows.into_iter().map(diff_row_to_change).collect()));
         }
-        let parent_rev = Revision::new(
-            self.repo
-                .revision(&parents[0])
-                .map_err(|_| ModelError::RevisionNotFound(parents[0].clone()))?
-                .id(),
-        );
-        let changes = self.repo.diff(&parent_rev, &rev, 0.5)?;
-        Ok((Some(parents[0].clone()), changes))
+
+        self.fill_diff_records(sha, parent_sha.as_deref(), &to_bytes, from_bytes.as_deref())?;
+        let rows = self
+            .cache_reader
+            .diff_rows(from_bytes.as_deref(), &to_bytes)?;
+        Ok((parent_sha, rows.into_iter().map(diff_row_to_change).collect()))
+    }
+
+    fn fill_diff_records(
+        &self,
+        sha: &str,
+        parent_sha: Option<&str>,
+        to_bytes: &[u8],
+        from_bytes: Option<&[u8]>,
+    ) -> Result<(), ModelError> {
+        let key = FillKey::DiffFrom {
+            from: from_bytes.map(|b| b.to_vec()),
+            to: to_bytes.to_vec(),
+        };
+        let err_slot: Arc<Mutex<Option<ModelError>>> = Arc::new(Mutex::new(None));
+        let cache = self.cache.clone();
+        let repo = self.repo.clone();
+        let sha_owned = sha.to_string();
+        let parent_owned = parent_sha.map(|s| s.to_string());
+        let to_bytes_owned = to_bytes.to_vec();
+        let from_bytes_owned = from_bytes.map(|b| b.to_vec());
+        let err_slot_for_closure = err_slot.clone();
+        self.fill_coord.coalesce(key, move || {
+            let res = (|| -> Result<(), ModelError> {
+                let rev = repo
+                    .revision(&sha_owned)
+                    .map_err(|_| ModelError::RevisionNotFound(sha_owned.clone()))?;
+                let records: Vec<FileChange> = match parent_owned {
+                    None => {
+                        let entries = repo.list_tree(&rev)?;
+                        let mut out = Vec::with_capacity(entries.len());
+                        for entry in entries {
+                            let object = repo
+                                .gix()
+                                .find_object(entry.blob_sha)
+                                .map_err(|e| GitError::Object(e.to_string()))?;
+                            let bytes = object.data.clone();
+                            let is_binary = crate::git::is_binary_bytes(&bytes);
+                            let (added, removed) = if is_binary {
+                                (None, None)
+                            } else {
+                                (Some(count_lines_bytes(&bytes)), Some(0))
+                            };
+                            out.push(FileChange {
+                                kind: ChangeKind::Added,
+                                path: entry.path,
+                                old_path: None,
+                                added_lines: added,
+                                removed_lines: removed,
+                                blob_sha: Some(entry.blob_sha),
+                                is_binary,
+                            });
+                        }
+                        out
+                    }
+                    Some(parent_sha) => {
+                        let parent_rev = repo
+                            .revision(&parent_sha)
+                            .map_err(|_| ModelError::RevisionNotFound(parent_sha.clone()))?;
+                        repo.diff(&parent_rev, &rev, 0.5)?
+                    }
+                };
+                let tx = cache.begin_batch()?;
+                for change in &records {
+                    tx.upsert_diff_record(
+                        from_bytes_owned.as_deref(),
+                        &to_bytes_owned,
+                        &CachedDiffRecord {
+                            path: change.path.clone(),
+                            old_path: change.old_path.clone(),
+                            kind: change_kind_to_code(change.kind),
+                            added_lines: change.added_lines.map(|n| n as i64),
+                            removed_lines: change.removed_lines.map(|n| n as i64),
+                            blob_sha: change.blob_sha.map(|b| b.as_slice().to_vec()),
+                            is_binary: change.is_binary,
+                        },
+                    )?;
+                }
+                tx.set_materialization_flag(&to_bytes_owned, MaterializationKind::Diff)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                *err_slot_for_closure.lock().unwrap() = Some(e);
+            }
+        });
+        if let Some(e) = err_slot.lock().unwrap().take() {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The ordered (newest-first) list of revisions on a branch, with the given walk mode.
@@ -274,7 +464,7 @@ impl RepographModel {
     ///
     /// Commits already marked complete are skipped, so this is safe to restart after an
     /// interruption.
-    // r[impl cache.resumable.commit-status]
+    // r[impl cache.lazy.commit-materialization-log]
     // r[impl observe.structured-logging]
     pub fn index_branch(
         &self,
@@ -301,7 +491,7 @@ impl RepographModel {
 
             if self
                 .cache_reader
-                .is_commit_indexed(&hex_to_bytes(sha))?
+                .materialization_flag(&hex_to_bytes(sha), MaterializationKind::BlobCoverage)?
             {
                 progress(IndexEvent::CommitSkipped { sha: sha.clone() });
                 continue;
@@ -315,7 +505,6 @@ impl RepographModel {
                 {
                     continue;
                 }
-                // Populate the cache; we track a "parsed or cache-hit" counter.
                 let existing = self
                     .cache_reader
                     .read_facts(row.blob_sha.as_slice(), self.analyzer_id)?;
@@ -330,7 +519,10 @@ impl RepographModel {
                 });
             }
             let tx = self.cache.begin_batch()?;
-            tx.mark_commit_indexed(&hex_to_bytes(sha))?;
+            tx.set_materialization_flag(
+                &hex_to_bytes(sha),
+                MaterializationKind::BlobCoverage,
+            )?;
             tx.commit()?;
             stats.commits_indexed += 1;
             tracing::info!(%sha, "commit indexed");
@@ -339,61 +531,141 @@ impl RepographModel {
         Ok(stats)
     }
 
-    /// Resolve and memo-cache a revision snapshot by full SHA.
+    /// Optional prefetch primitive. Walks the given [`WarmScope`] and forces every lazy
+    /// fill path a query would touch. Safe to call on a partially warmed cache; already
+    /// materialized commits are skipped.
+    // r[impl cache.open.warm-optional]
+    pub fn warm(
+        &self,
+        scope: &WarmScope,
+        mut progress: impl FnMut(IndexEvent),
+    ) -> Result<IndexStats, ModelError> {
+        let shas = match scope {
+            WarmScope::Head => vec![self.head_sha()?],
+            WarmScope::Branch(name) => self.revisions_on_branch(name, WalkMode::FullDag)?,
+            WarmScope::RevisionsInRange { from, to } => {
+                self.revisions_in_range(from.as_deref(), to, WalkMode::FullDag)?
+            }
+            WarmScope::All => self.all_known_commit_shas()?,
+        };
+        let mut stats = IndexStats::default();
+        let total = shas.len();
+        for (i, sha) in shas.iter().enumerate() {
+            stats.commits_visited += 1;
+            progress(IndexEvent::CommitStarted {
+                sha: sha.clone(),
+                index: i,
+                total,
+            });
+            // snapshot() forces tree_listings fill; facts_for() forces blob parsing;
+            // changes_at() forces diff_records fill.
+            let snap = self.snapshot(sha)?;
+            let _ = self.changes_at(sha)?;
+            if self
+                .cache_reader
+                .materialization_flag(&hex_to_bytes(sha), MaterializationKind::BlobCoverage)?
+            {
+                progress(IndexEvent::CommitSkipped { sha: sha.clone() });
+                continue;
+            }
+            for row in &snap.files {
+                if !self.analyzer.supports_extension(extension_of(&row.path)) {
+                    continue;
+                }
+                let existing = self
+                    .cache_reader
+                    .read_facts(row.blob_sha.as_slice(), self.analyzer_id)?;
+                if existing.is_some() {
+                    stats.blobs_cached += 1;
+                    continue;
+                }
+                let _ = self.facts_for(&row.path, &row.blob_sha)?;
+                stats.blobs_parsed += 1;
+                progress(IndexEvent::BlobParsed {
+                    sha: row.blob_sha.to_hex().to_string(),
+                });
+            }
+            let tx = self.cache.begin_batch()?;
+            tx.set_materialization_flag(
+                &hex_to_bytes(sha),
+                MaterializationKind::BlobCoverage,
+            )?;
+            tx.commit()?;
+            stats.commits_indexed += 1;
+            progress(IndexEvent::CommitFinished { sha: sha.clone() });
+        }
+        Ok(stats)
+    }
+
+    fn all_known_commit_shas(&self) -> Result<Vec<String>, ModelError> {
+        // Read every recorded commit from the cache; this mirrors the eager-populate call
+        // site in `finish`, so "all" means "everything reachable from refs at open time".
+        let gix = self.repo.gix();
+        let mut out: Vec<String> = Vec::new();
+        let platform = gix
+            .references()
+            .map_err(|e| GitError::Walk(e.to_string()))?;
+        let mut iter = platform
+            .all()
+            .map_err(|e| GitError::Walk(e.to_string()))?;
+        let mut tips: Vec<Revision> = Vec::new();
+        while let Some(rref) = iter.next() {
+            let Ok(mut rref) = rref else { continue };
+            if let Ok(id) = rref.peel_to_id_in_place() {
+                tips.push(Revision::new(id.detach()));
+            }
+        }
+        if tips.is_empty() {
+            return Ok(out);
+        }
+        use std::collections::HashSet;
+        let mut seen: HashSet<String> = HashSet::new();
+        for tip in tips {
+            let revs = self.repo.revisions_in_range(None, &tip, WalkMode::FullDag)?;
+            for r in revs {
+                let sha = r.sha();
+                if seen.insert(sha.clone()) {
+                    out.push(sha);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve and memo-cache a revision snapshot by full SHA. Consults the persistent
+    /// tree-listings table before falling back to gix, and writes the result back on a
+    /// miss so later queries read straight from SQLite.
+    // r[impl cache.lazy.tree-listings-table]
     pub fn snapshot(&self, sha: &str) -> Result<Arc<RevisionSnapshot>, ModelError> {
         if let Some(hit) = self.snapshots.lock().unwrap().get(sha) {
             return Ok(hit.clone());
         }
-        let rev = self
-            .repo
-            .revision(sha)
-            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
-        let meta = {
-            let inner = self.repo.gix();
-            let commit = inner
-                .find_commit(rev.id())
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
-            let author = commit
-                .author()
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
-            let committer = commit
-                .committer()
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
-            let authored_ts = author
-                .time()
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
-                .seconds;
-            let committer_ts = committer
-                .time()
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
-                .seconds;
-            let message = commit
-                .message_raw()
-                .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
-                .to_string();
-            RevisionMeta {
-                sha: rev.sha(),
-                author_name: author.name.to_string(),
-                author_email: author.email.to_string(),
-                authored_ts,
-                committer_ts,
-                message,
-            }
-        };
-        let entries = self.repo.list_tree(&rev)?;
-        let mut files: Vec<FileRow> = Vec::with_capacity(entries.len());
-        for TreeEntry {
-            path,
-            blob_sha,
-            mode,
-        } in entries
+        let sha_bytes = hex_to_bytes(sha);
+
+        // Meta comes from the eager commit DAG when present; otherwise fall back to gix
+        // and upsert so subsequent opens read from cache.
+        let meta = self.commit_meta(sha, &sha_bytes)?;
+
+        // Tree listing: read cache if materialized, else fill-coalesce via gix.
+        let files: Vec<FileRow> = if self
+            .cache_reader
+            .materialization_flag(&sha_bytes, MaterializationKind::Tree)?
         {
-            files.push(FileRow {
-                path,
-                blob_sha,
-                mode,
-            });
-        }
+            self.cache_reader
+                .tree_rows(&sha_bytes)?
+                .into_iter()
+                .map(|row| FileRow {
+                    path: row.path,
+                    blob_sha: ObjectId::try_from(row.blob_sha.as_slice())
+                        .expect("blob sha column is always 20 bytes"),
+                    mode: file_mode_from_code(row.mode),
+                })
+                .collect()
+        } else {
+            self.fill_tree_listing(sha, &sha_bytes)?
+        };
+
+        let mut files = files;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let files_by_path: BTreeMap<String, usize> = files
             .iter()
@@ -415,6 +687,127 @@ impl RepographModel {
         Ok(snap)
     }
 
+    fn commit_meta(&self, sha: &str, sha_bytes: &[u8]) -> Result<RevisionMeta, ModelError> {
+        if let Some(h) = self.cache_reader.commit_header(sha_bytes)? {
+            return Ok(RevisionMeta {
+                sha: sha.to_string(),
+                author_name: h.author_name,
+                author_email: h.author_email,
+                authored_ts: h.authored_ts,
+                committer_ts: h.committer_ts,
+                message: String::from_utf8_lossy(&h.message_raw).into_owned(),
+            });
+        }
+        // Commit didn't land in the eager DAG pass (e.g. a commit discovered later via a
+        // parent walk). Fall back to gix, then upsert.
+        let rev = self
+            .repo
+            .revision(sha)
+            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
+        let inner = self.repo.gix();
+        let commit = inner
+            .find_commit(rev.id())
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
+        let author = commit
+            .author()
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
+        let committer = commit
+            .committer()
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?;
+        let authored_ts = author
+            .time()
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
+            .seconds;
+        let committer_ts = committer
+            .time()
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
+            .seconds;
+        let message_raw = commit
+            .message_raw()
+            .map_err(|e| ModelError::Git(GitError::Object(e.to_string())))?
+            .to_vec();
+        let header = CommitHeader {
+            sha: sha_bytes.to_vec(),
+            author_name: author.name.to_string(),
+            author_email: author.email.to_string(),
+            authored_ts,
+            committer_ts,
+            message_raw: message_raw.clone(),
+        };
+        let parents: Vec<Vec<u8>> = commit
+            .parent_ids()
+            .map(|p| p.detach().as_slice().to_vec())
+            .collect();
+        self.cache.upsert_commit(&header, &parents)?;
+        Ok(RevisionMeta {
+            sha: sha.to_string(),
+            author_name: header.author_name,
+            author_email: header.author_email,
+            authored_ts,
+            committer_ts,
+            message: String::from_utf8_lossy(&message_raw).into_owned(),
+        })
+    }
+
+    fn fill_tree_listing(
+        &self,
+        sha: &str,
+        sha_bytes: &[u8],
+    ) -> Result<Vec<FileRow>, ModelError> {
+        // Coalesce concurrent fills; waiters re-read cache after the owner completes.
+        let key = FillKey::TreeAt(sha_bytes.to_vec());
+        let err_slot: Arc<Mutex<Option<ModelError>>> = Arc::new(Mutex::new(None));
+        let cache = self.cache.clone();
+        let repo = self.repo.clone();
+        let sha_owned = sha.to_string();
+        let sha_bytes_owned = sha_bytes.to_vec();
+        let err_slot_for_closure = err_slot.clone();
+        self.fill_coord.coalesce(key, move || {
+            let res = (|| -> Result<(), ModelError> {
+                let rev = repo
+                    .revision(&sha_owned)
+                    .map_err(|_| ModelError::RevisionNotFound(sha_owned.clone()))?;
+                let entries = repo.list_tree(&rev)?;
+                let tx = cache.begin_batch()?;
+                for TreeEntry {
+                    path,
+                    blob_sha,
+                    mode,
+                } in &entries
+                {
+                    tx.upsert_tree_entry(
+                        &sha_bytes_owned,
+                        &CachedTreeEntry {
+                            path: path.clone(),
+                            blob_sha: blob_sha.as_slice().to_vec(),
+                            mode: file_mode_to_code(*mode),
+                        },
+                    )?;
+                }
+                tx.set_materialization_flag(&sha_bytes_owned, MaterializationKind::Tree)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                *err_slot_for_closure.lock().unwrap() = Some(e);
+            }
+        });
+        if let Some(e) = err_slot.lock().unwrap().take() {
+            return Err(e);
+        }
+        // Read fresh from cache.
+        let rows = self.cache_reader.tree_rows(sha_bytes)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| FileRow {
+                path: row.path,
+                blob_sha: ObjectId::try_from(row.blob_sha.as_slice())
+                    .expect("blob sha column is always 20 bytes"),
+                mode: file_mode_from_code(row.mode),
+            })
+            .collect())
+    }
+
     /// Read a blob's raw bytes, memoizing to survive repeated Trustfall neighbor resolution.
     pub fn blob_bytes(&self, blob: &ObjectId) -> Result<Arc<Vec<u8>>, ModelError> {
         if let Some(hit) = self.blob_memo.lock().unwrap().get(blob) {
@@ -432,6 +825,7 @@ impl RepographModel {
     /// yield `Ok(None)` here; the raw error is persisted in the cache's `parse_error`
     /// column so callers that care (e.g. failure telemetry) can pull it out.
     // r[impl schema.invariant.blob-identity]
+    // r[impl cache.lazy.coalescing]
     pub fn facts_for(
         &self,
         path: &str,
@@ -461,33 +855,75 @@ impl RepographModel {
             return Ok(arc);
         }
 
-        // Cache miss: parse, persist, memoize.
+        // Cache miss: coalesce the parse, then re-read.
+        let key = FillKey::BlobFacts {
+            blob: blob.as_slice().to_vec(),
+            analyzer_id: self.analyzer_id,
+        };
+        let err_slot: Arc<Mutex<Option<ModelError>>> = Arc::new(Mutex::new(None));
+        let err_slot_for_closure = err_slot.clone();
         let bytes = self.blob_bytes(blob)?;
-        let outcome = self.analyzer.analyze(path, &bytes);
-        let facts = match outcome {
-            ParseOutcome::Ok(facts) => {
-                self.cache
-                    .write_facts(blob.as_slice(), self.analyzer_id, &facts, None)?;
-                Some(facts)
+        let cache = self.cache.clone();
+        let analyzer_id = self.analyzer_id;
+        let path_owned = path.to_string();
+        let blob_owned = *blob;
+        // Move the analyzer behaviour in as a closure; `OxcAnalyzer` is cheap to
+        // reconstruct per fill and is not easily cloneable.
+        let bytes_for_closure = bytes.clone();
+        self.fill_coord.coalesce(key, move || {
+            let res = (|| -> Result<(), ModelError> {
+                // Re-check: a racing thread may already have written.
+                if cache
+                    .read_facts(blob_owned.as_slice(), analyzer_id)?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                let analyzer = OxcAnalyzer::new();
+                let outcome = analyzer.analyze(&path_owned, &bytes_for_closure);
+                match outcome {
+                    ParseOutcome::Ok(facts) => {
+                        cache.write_facts(
+                            blob_owned.as_slice(),
+                            analyzer_id,
+                            &facts,
+                            None,
+                        )?;
+                    }
+                    ParseOutcome::Failed { diagnostics } => {
+                        cache.write_facts(
+                            blob_owned.as_slice(),
+                            analyzer_id,
+                            &Facts::default(),
+                            Some(&diagnostics),
+                        )?;
+                    }
+                    ParseOutcome::NotUtf8 => {
+                        cache.write_facts(
+                            blob_owned.as_slice(),
+                            analyzer_id,
+                            &Facts::default(),
+                            Some("source is not valid utf-8"),
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                *err_slot_for_closure.lock().unwrap() = Some(e);
             }
-            ParseOutcome::Failed { diagnostics } => {
-                self.cache.write_facts(
-                    blob.as_slice(),
-                    self.analyzer_id,
-                    &Facts::default(),
-                    Some(&diagnostics),
-                )?;
-                None
-            }
-            ParseOutcome::NotUtf8 => {
-                self.cache.write_facts(
-                    blob.as_slice(),
-                    self.analyzer_id,
-                    &Facts::default(),
-                    Some("source is not valid utf-8"),
-                )?;
-                None
-            }
+        });
+        if let Some(e) = err_slot.lock().unwrap().take() {
+            return Err(e);
+        }
+
+        // Read the cached result now that the fill has committed.
+        let facts = match self
+            .cache_reader
+            .read_facts(blob.as_slice(), self.analyzer_id)?
+        {
+            Some(CachedFacts::Parsed(f)) => Some(f),
+            Some(CachedFacts::Failed { .. }) | None => None,
         };
         let arc = Arc::new(facts);
         self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
@@ -502,6 +938,21 @@ pub struct IndexStats {
     pub commits_indexed: usize,
     pub blobs_parsed: usize,
     pub blobs_cached: usize,
+}
+
+/// Scope passed to [`RepographModel::warm`]. An enum rather than a pair of booleans so
+/// new scopes can be added without breaking existing callers.
+// r[impl cache.open.warm-optional]
+#[derive(Debug, Clone)]
+pub enum WarmScope {
+    /// Only the current HEAD revision.
+    Head,
+    /// Every commit reachable from `name`.
+    Branch(String),
+    /// Every commit in the range `(from, to]` (full DAG walk).
+    RevisionsInRange { from: Option<String>, to: String },
+    /// Every commit reachable from any ref in the repository.
+    All,
 }
 
 /// Progress event emitted by [`RepographModel::index_branch`].
@@ -533,6 +984,70 @@ fn hex_digit(b: u8) -> u8 {
         b'a'..=b'f' => b - b'a' + 10,
         b'A'..=b'F' => b - b'A' + 10,
         _ => 0,
+    }
+}
+
+fn hex_from_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn file_mode_to_code(mode: FileMode) -> i64 {
+    match mode {
+        FileMode::Blob => 0,
+        FileMode::BlobExecutable => 1,
+        FileMode::Symlink => 2,
+        FileMode::Tree => 3,
+        FileMode::Commit => 4,
+    }
+}
+
+fn file_mode_from_code(code: i64) -> FileMode {
+    match code {
+        1 => FileMode::BlobExecutable,
+        2 => FileMode::Symlink,
+        3 => FileMode::Tree,
+        4 => FileMode::Commit,
+        _ => FileMode::Blob,
+    }
+}
+
+fn change_kind_to_code(kind: ChangeKind) -> i64 {
+    match kind {
+        ChangeKind::Added => 0,
+        ChangeKind::Modified => 1,
+        ChangeKind::Removed => 2,
+        ChangeKind::Renamed => 3,
+        ChangeKind::Copied => 4,
+    }
+}
+
+fn change_kind_from_code(code: i64) -> ChangeKind {
+    match code {
+        1 => ChangeKind::Modified,
+        2 => ChangeKind::Removed,
+        3 => ChangeKind::Renamed,
+        4 => ChangeKind::Copied,
+        _ => ChangeKind::Added,
+    }
+}
+
+fn diff_row_to_change(row: CachedDiffRecord) -> FileChange {
+    FileChange {
+        kind: change_kind_from_code(row.kind),
+        path: row.path,
+        old_path: row.old_path,
+        added_lines: row.added_lines.map(|n| n as u32),
+        removed_lines: row.removed_lines.map(|n| n as u32),
+        blob_sha: row
+            .blob_sha
+            .and_then(|b| ObjectId::try_from(b.as_slice()).ok()),
+        is_binary: row.is_binary,
     }
 }
 

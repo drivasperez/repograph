@@ -1,7 +1,8 @@
 //! Thin CLI over the [`repograph`] library.
 //!
 //! Usage:
-//!   repograph index <repo> [--branch <name>] [--first-parent]
+//!   repograph warm  <repo> [--scope head|branch:<name>|range:<from>..<to>|all]
+//!   repograph index <repo> [--branch <name>] [--first-parent]   (legacy alias for warm)
 //!   repograph query <repo> <graphql>
 //!   repograph head  <repo>
 //!   repograph schema
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use repograph::git::WalkMode;
-use repograph::model::{IndexEvent, RepographModel};
+use repograph::model::{IndexEvent, RepographModel, WarmScope};
 use repograph::trustfall_adapter::{execute_query, schema_sdl};
 use trustfall::FieldValue;
 
@@ -31,7 +32,8 @@ fn main() -> ExitCode {
     let cmd = args[0].as_str();
     let rest = &args[1..];
     let result = match cmd {
-        "index" => cmd_index(rest),
+        "warm" => cmd_warm(rest),
+        "index" => cmd_index_legacy(rest),
         "query" => cmd_query(rest),
         "head" => cmd_head(rest),
         "schema" => cmd_schema(rest),
@@ -59,7 +61,8 @@ fn print_usage() {
         "repograph — query a TS repo across git history
 
 commands:
-    repograph index  <repo> [--branch <name>] [--first-parent]
+    repograph warm   <repo> [--scope head|branch:<name>|range:<from>..<to>|all]
+    repograph index  <repo> [--branch <name>] [--first-parent]   (legacy alias)
     repograph query  <repo> <graphql>
     repograph head   <repo>
     repograph schema"
@@ -84,13 +87,71 @@ fn cmd_head(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_index(args: &[String]) -> Result<(), String> {
+// r[impl cache.open.warm-optional]
+fn cmd_warm(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: repograph warm <repo> [--scope head|branch:<name>|range:<from>..<to>|all]".into());
+    }
+    let repo = PathBuf::from(&args[0]);
+    let mut scope = WarmScope::Head;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scope" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "--scope requires a value".to_string())?;
+                scope = parse_scope(&raw)?;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let model = open_model(&repo)?;
+    run_warm(&model, &scope)
+}
+
+fn parse_scope(raw: &str) -> Result<WarmScope, String> {
+    if raw == "head" {
+        Ok(WarmScope::Head)
+    } else if raw == "all" {
+        Ok(WarmScope::All)
+    } else if let Some(name) = raw.strip_prefix("branch:") {
+        Ok(WarmScope::Branch(name.to_string()))
+    } else if let Some(range) = raw.strip_prefix("range:") {
+        let (from, to) = range
+            .split_once("..")
+            .ok_or_else(|| "range scope expects <from>..<to>".to_string())?;
+        let from = if from.is_empty() {
+            None
+        } else {
+            Some(from.to_string())
+        };
+        Ok(WarmScope::RevisionsInRange {
+            from,
+            to: to.to_string(),
+        })
+    } else {
+        Err(format!(
+            "unknown scope `{raw}` (expected head, branch:<name>, range:<from>..<to>, all)"
+        ))
+    }
+}
+
+fn cmd_index_legacy(args: &[String]) -> Result<(), String> {
+    // Legacy surface: `repograph index <repo> [--branch <name>] [--first-parent]` is kept
+    // so downstream scripts don't break. It now routes through warm with the equivalent
+    // scope. `--first-parent` is documented in the legacy help but ignored by warm
+    // because WarmScope::Branch always uses FullDag; users who need first-parent walks
+    // should switch to the Trustfall API.
     if args.is_empty() {
         return Err("usage: repograph index <repo> [--branch <name>] [--first-parent]".into());
     }
     let repo = PathBuf::from(&args[0]);
     let mut branch = "main".to_string();
-    let mut mode = WalkMode::FullDag;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -102,36 +163,33 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "--branch requires a value".to_string())?;
             }
             "--first-parent" => {
-                mode = WalkMode::FirstParent;
+                // Legacy flag; the warm CLI doesn't expose first-parent walks.
             }
             other => return Err(format!("unknown flag: {other}")),
         }
         i += 1;
     }
-
     let model = open_model(&repo)?;
+    run_warm(&model, &WarmScope::Branch(branch))
+}
+
+fn run_warm(model: &Arc<RepographModel>, scope: &WarmScope) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     let stats = model
-        .index_branch(&branch, mode, |event| {
-            // Progress is delivered through a callback; the CLI pretty-prints it.
-            // r[impl observe.progress-reporting]
-            match event {
-                IndexEvent::CommitStarted { sha, index, total } => {
-                    let _ = writeln!(out, "[{}/{}] {}", index + 1, total, short(&sha));
-                }
-                IndexEvent::CommitSkipped { sha } => {
-                    let _ = writeln!(out, "    skipped {}", short(&sha));
-                }
-                IndexEvent::BlobParsed { .. } => {
-                    // Too noisy by default; omit.
-                }
-                IndexEvent::CommitFinished { .. } => {}
+        .warm(scope, |event| match event {
+            IndexEvent::CommitStarted { sha, index, total } => {
+                let _ = writeln!(out, "[{}/{}] {}", index + 1, total, short(&sha));
             }
+            IndexEvent::CommitSkipped { sha } => {
+                let _ = writeln!(out, "    skipped {}", short(&sha));
+            }
+            IndexEvent::BlobParsed { .. } => {}
+            IndexEvent::CommitFinished { .. } => {}
         })
         .map_err(|e| e.to_string())?;
     writeln!(
         out,
-        "visited {} commits, indexed {} ({} blobs parsed, {} cache hits)",
+        "warmed {} commits ({} indexed, {} blobs parsed, {} cache hits)",
         stats.commits_visited, stats.commits_indexed, stats.blobs_parsed, stats.blobs_cached
     )
     .map_err(|e| e.to_string())?;
@@ -145,7 +203,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
     let repo = PathBuf::from(&args[0]);
     let query = &args[1];
     let model = open_model(&repo)?;
-    let rows = execute_query(model, query, BTreeMap::new()).map_err(|e| e)?;
+    let rows = execute_query(model, query, BTreeMap::new())?;
     let mut out = std::io::stdout().lock();
     for row in rows {
         write!(out, "{{").map_err(|e| e.to_string())?;
@@ -189,3 +247,8 @@ fn render_value(v: &FieldValue) -> String {
         other => format!("{other:?}"),
     }
 }
+
+// Touch WalkMode to keep the re-export's "used" status unambiguous for linters even if
+// we drop first-parent walks from the CLI in the future.
+#[allow(dead_code)]
+fn _walk_mode_touch(_: WalkMode) {}

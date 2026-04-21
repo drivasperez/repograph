@@ -107,6 +107,17 @@ The persistent index MUST be a single SQLite database file (default `.repograph/
 r[cache.sqlite.pragmas]
 On open, the database MUST be configured with `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and a non-trivial `mmap_size`. These are chosen for durability-vs-throughput at indexing scale.
 
+### 4.1a Open Semantics
+
+r[cache.open.eager-commit-dag]
+`Cache::open` MUST populate the commit DAG (one row per commit: sha, author, committer_ts, parent shas) eagerly before returning. This is the only eager materialization; everything else fills lazily on query.
+
+r[cache.open.no-index-phase]
+`Cache::open` MUST NOT require a prior `repograph index` invocation. A freshly-opened cache against an unseen repository MUST be queryable immediately; missing data fills lazily.
+
+r[cache.open.warm-optional]
+The library MAY expose a `Cache::warm(scope)` primitive that proactively triggers the same lazy-fill paths that queries would. `warm` MUST NOT be a precondition of any query; it's a latency optimization only.
+
 ### 4.2 Schema and Migrations
 
 r[cache.schema.version-table]
@@ -129,16 +140,22 @@ The `facts` column MUST store a binary serialization (not JSON). The on-disk for
 r[cache.parsed-blobs.idempotent]
 Writing a parse result for an already-cached `(blob_sha, analyzer_id)` MUST be idempotent (insert-or-ignore). Re-parsing a blob that already has a cached result is not required.
 
-### 4.4 Resumability
+### 4.4 Lazy Fill
 
-r[cache.resumable.checkpoints]
-The indexer MUST commit SQLite transactions at checkpoint boundaries, so that an interrupted indexing run loses at most the most recent uncommitted batch.
+r[cache.lazy.fill-transactional]
+Each lazy fill (tree listing, diff record set, blob parse result) MUST be written to the cache inside a single transaction. An interrupted fill MUST leave the cache in a state consistent with "this data has not yet been populated"; partial results are forbidden.
 
-r[cache.resumable.commit-status]
-The `indexed_commits` table MUST record, for each commit that the indexer has visited, whether its tree and diff have been fully processed. Restarting an indexing run MUST skip commits already marked complete.
+r[cache.lazy.idempotent]
+Fills MUST be idempotent on `(commit_sha, path)` for tree entries, `(commit_sha, parent_sha, path)` for diff records, and `(blob_sha, analyzer_id)` for parse results. Multiple queries that race to populate the same cell MUST converge on the same state without error.
 
-r[cache.resumable.no-partial-rows]
-It MUST NOT be possible for an interrupted run to leave a commit marked "complete" while some of its blobs are unparsed. This invariant MUST be enforced by the ordering of writes within a transaction.
+r[cache.lazy.coalescing]
+The library MUST coalesce concurrent in-process fills of the same key so that N concurrent queries asking for the same blob's parse facts trigger at most ONE underlying parse. This prevents thundering-herd parsing under concurrent query load.
+
+r[cache.lazy.tree-listings-table]
+The `tree_listings` table (or equivalent materialization) MUST be keyed by `(commit_sha, path)`. The presence of any row for a given `commit_sha` MUST NOT be interpreted as "this commit's tree is fully cached"; completeness is tracked separately.
+
+r[cache.lazy.commit-materialization-log]
+A `commit_materialization` table MUST record, per commit, whether each materialized data kind (tree | diff-vs-parent | blob-parse-coverage) has been fully populated. Queries MUST consult this table before trusting aggregation results that depend on a commit being complete. Partially-materialized commits MUST be completable by a later fill without rework of already-present rows.
 
 ## 5. Analysis Layer
 

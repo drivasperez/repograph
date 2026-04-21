@@ -26,7 +26,7 @@ mod sqlite;
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
 // r[impl cache.schema.version-table]
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// Binary-format version of a `Facts` entry. Bumping this forces cached rows to be
 /// re-parsed because the analyzer row's `facts_format_version` will no longer match.
@@ -71,6 +71,48 @@ pub enum CachedFacts {
     Failed { diagnostic: String },
 }
 
+/// Per-commit header written eagerly on model open.
+// r[impl cache.open.eager-commit-dag]
+#[derive(Debug, Clone)]
+pub struct CommitHeader {
+    pub sha: Vec<u8>,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_ts: i64,
+    pub committer_ts: i64,
+    pub message_raw: Vec<u8>,
+}
+
+/// One of the three lazy-fill kinds tracked per commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializationKind {
+    Tree,
+    Diff,
+    BlobCoverage,
+}
+
+/// Cached tree-listing entry for a single (commit, path) pair.
+// r[impl cache.lazy.tree-listings-table]
+#[derive(Debug, Clone)]
+pub struct CachedTreeEntry {
+    pub path: String,
+    pub blob_sha: Vec<u8>,
+    pub mode: i64,
+}
+
+/// Cached diff record between a (from_sha, to_sha) pair. `from_sha == None` means the
+/// "to" side is an initial commit.
+#[derive(Debug, Clone)]
+pub struct CachedDiffRecord {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub kind: i64,
+    pub added_lines: Option<i64>,
+    pub removed_lines: Option<i64>,
+    pub blob_sha: Option<Vec<u8>>,
+    pub is_binary: bool,
+}
+
 impl CachedFacts {
     /// Convenience: `Some(&Facts)` on parse success, `None` on parse failure.
     pub fn facts(&self) -> Option<&Facts> {
@@ -96,18 +138,37 @@ pub trait CacheReader: Send + Sync + std::fmt::Debug {
         analyzer_id: i64,
     ) -> Result<Option<CachedFacts>, CacheError>;
 
-    // r[impl cache.resumable.commit-status]
-    fn is_commit_indexed(&self, sha: &[u8]) -> Result<bool, CacheError>;
-
     // r[impl cache.schema.version-table]
     fn schema_version(&self) -> Result<i64, CacheError>;
+
+    // r[impl cache.open.eager-commit-dag]
+    fn commit_header(&self, sha: &[u8]) -> Result<Option<CommitHeader>, CacheError>;
+
+    // r[impl cache.open.eager-commit-dag]
+    fn commit_parents(&self, sha: &[u8]) -> Result<Vec<Vec<u8>>, CacheError>;
+
+    // r[impl cache.lazy.commit-materialization-log]
+    fn materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<bool, CacheError>;
+
+    // r[impl cache.lazy.tree-listings-table]
+    fn tree_rows(&self, commit_sha: &[u8]) -> Result<Vec<CachedTreeEntry>, CacheError>;
+
+    fn diff_rows(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+    ) -> Result<Vec<CachedDiffRecord>, CacheError>;
 }
 
 /// Write-side of the parse cache.
 pub trait CacheWriter: Send + Sync + std::fmt::Debug {
     /// Store an analysis outcome for `(blob_sha, analyzer_id)`. Idempotent: the first
     /// write wins.
-    // r[impl cache.parsed-blobs.idempotent]
+    // r[impl cache.lazy.idempotent]
     // r[impl cache.parsed-blobs.facts-format]
     fn write_facts(
         &self,
@@ -117,8 +178,33 @@ pub trait CacheWriter: Send + Sync + std::fmt::Debug {
         parse_error: Option<&str>,
     ) -> Result<(), CacheError>;
 
-    // r[impl cache.resumable.commit-status]
-    fn mark_commit_indexed(&self, sha: &[u8]) -> Result<(), CacheError>;
+    // r[impl cache.lazy.commit-materialization-log]
+    fn set_materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<(), CacheError>;
+
+    // r[impl cache.open.eager-commit-dag]
+    fn upsert_commit(
+        &self,
+        header: &CommitHeader,
+        parents: &[Vec<u8>],
+    ) -> Result<(), CacheError>;
+
+    // r[impl cache.lazy.tree-listings-table]
+    fn upsert_tree_entry(
+        &self,
+        commit_sha: &[u8],
+        entry: &CachedTreeEntry,
+    ) -> Result<(), CacheError>;
+
+    fn upsert_diff_record(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+        record: &CachedDiffRecord,
+    ) -> Result<(), CacheError>;
 }
 
 /// Opened handle on a `.repograph/index.db` SQLite database.
@@ -207,14 +293,70 @@ impl CacheReader for Cache {
         sqlite::read_facts_row(&conn, blob_sha, analyzer_id)
     }
 
-    fn is_commit_indexed(&self, sha: &[u8]) -> Result<bool, CacheError> {
-        let conn = self.conn.lock().unwrap();
-        sqlite::is_commit_indexed_row(&conn, sha)
-    }
-
     fn schema_version(&self) -> Result<i64, CacheError> {
         let conn = self.conn.lock().unwrap();
         sqlite::schema_version_row(&conn)
+    }
+
+    fn commit_header(&self, sha: &[u8]) -> Result<Option<CommitHeader>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        let row = sqlite::commit_row(&conn, sha)?;
+        Ok(row.map(|r| CommitHeader {
+            sha: r.sha,
+            author_name: r.author_name,
+            author_email: r.author_email,
+            authored_ts: r.authored_ts,
+            committer_ts: r.committer_ts,
+            message_raw: r.message_raw,
+        }))
+    }
+
+    fn commit_parents(&self, sha: &[u8]) -> Result<Vec<Vec<u8>>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::commit_parents_row(&conn, sha)
+    }
+
+    fn materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<bool, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::materialization_flag(&conn, sha, kind.into())
+    }
+
+    fn tree_rows(&self, commit_sha: &[u8]) -> Result<Vec<CachedTreeEntry>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = sqlite::tree_rows(&conn, commit_sha)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| CachedTreeEntry {
+                path: r.path,
+                blob_sha: r.blob_sha,
+                mode: r.mode,
+            })
+            .collect())
+    }
+
+    fn diff_rows(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+    ) -> Result<Vec<CachedDiffRecord>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = sqlite::diff_rows(&conn, from_sha, to_sha)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| CachedDiffRecord {
+                path: r.path,
+                old_path: r.old_path,
+                kind: r.kind,
+                added_lines: r.added_lines,
+                removed_lines: r.removed_lines,
+                blob_sha: r.blob_sha,
+                is_binary: r.is_binary,
+            })
+            .collect())
     }
 }
 
@@ -230,9 +372,83 @@ impl CacheWriter for Cache {
         sqlite::write_facts_row(&conn, blob_sha, analyzer_id, facts, parse_error)
     }
 
-    fn mark_commit_indexed(&self, sha: &[u8]) -> Result<(), CacheError> {
+    fn set_materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<(), CacheError> {
         let conn = self.conn.lock().unwrap();
-        sqlite::mark_commit_indexed_row(&conn, sha)
+        sqlite::set_materialization_flag(&conn, sha, kind.into())
+    }
+
+    fn upsert_commit(
+        &self,
+        header: &CommitHeader,
+        parents: &[Vec<u8>],
+    ) -> Result<(), CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::upsert_commit_row(
+            &conn,
+            &sqlite::CommitRow {
+                sha: header.sha.clone(),
+                author_name: header.author_name.clone(),
+                author_email: header.author_email.clone(),
+                authored_ts: header.authored_ts,
+                committer_ts: header.committer_ts,
+                message_raw: header.message_raw.clone(),
+            },
+            parents,
+        )
+    }
+
+    fn upsert_tree_entry(
+        &self,
+        commit_sha: &[u8],
+        entry: &CachedTreeEntry,
+    ) -> Result<(), CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::upsert_tree_row(
+            &conn,
+            commit_sha,
+            &sqlite::TreeListingRow {
+                path: entry.path.clone(),
+                blob_sha: entry.blob_sha.clone(),
+                mode: entry.mode,
+            },
+        )
+    }
+
+    fn upsert_diff_record(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+        record: &CachedDiffRecord,
+    ) -> Result<(), CacheError> {
+        let conn = self.conn.lock().unwrap();
+        sqlite::upsert_diff_row(
+            &conn,
+            from_sha,
+            to_sha,
+            &sqlite::DiffRecordRow {
+                path: record.path.clone(),
+                old_path: record.old_path.clone(),
+                kind: record.kind,
+                added_lines: record.added_lines,
+                removed_lines: record.removed_lines,
+                blob_sha: record.blob_sha.clone(),
+                is_binary: record.is_binary,
+            },
+        )
+    }
+}
+
+impl From<MaterializationKind> for sqlite::MaterializationKind {
+    fn from(k: MaterializationKind) -> Self {
+        match k {
+            MaterializationKind::Tree => Self::Tree,
+            MaterializationKind::Diff => Self::Diff,
+            MaterializationKind::BlobCoverage => Self::BlobCoverage,
+        }
     }
 }
 
@@ -268,8 +484,52 @@ impl<'c> IndexTransaction<'c> {
         sqlite::write_facts_row(&self.guard, blob_sha, analyzer_id, facts, parse_error)
     }
 
-    pub fn mark_commit_indexed(&self, sha: &[u8]) -> Result<(), CacheError> {
-        sqlite::mark_commit_indexed_row(&self.guard, sha)
+    // r[impl cache.lazy.commit-materialization-log]
+    pub fn set_materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<(), CacheError> {
+        sqlite::set_materialization_flag(&self.guard, sha, kind.into())
+    }
+
+    // r[impl cache.lazy.tree-listings-table]
+    pub fn upsert_tree_entry(
+        &self,
+        commit_sha: &[u8],
+        entry: &CachedTreeEntry,
+    ) -> Result<(), CacheError> {
+        sqlite::upsert_tree_row(
+            &self.guard,
+            commit_sha,
+            &sqlite::TreeListingRow {
+                path: entry.path.clone(),
+                blob_sha: entry.blob_sha.clone(),
+                mode: entry.mode,
+            },
+        )
+    }
+
+    pub fn upsert_diff_record(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+        record: &CachedDiffRecord,
+    ) -> Result<(), CacheError> {
+        sqlite::upsert_diff_row(
+            &self.guard,
+            from_sha,
+            to_sha,
+            &sqlite::DiffRecordRow {
+                path: record.path.clone(),
+                old_path: record.old_path.clone(),
+                kind: record.kind,
+                added_lines: record.added_lines,
+                removed_lines: record.removed_lines,
+                blob_sha: record.blob_sha.clone(),
+                is_binary: record.is_binary,
+            },
+        )
     }
 
     pub fn commit(mut self) -> Result<(), CacheError> {
