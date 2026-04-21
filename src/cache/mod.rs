@@ -152,6 +152,18 @@ pub trait CacheReader: Send + Sync + std::fmt::Debug {
         analyzer_id: i64,
     ) -> Result<Option<CachedFacts>, CacheError>;
 
+    /// Batched version of [`Self::read_facts`]. Issues one query per fact-kind table
+    /// with a `WHERE blob_sha IN (…)` clause, then demuxes results by blob. This is the
+    /// primitive that lets the Trustfall adapter satisfy `r[api.adapter.batching]`:
+    /// N vertices flowing into a code-decl edge produce a bounded (per-fact-kind) number
+    /// of SQL round trips, not one per vertex.
+    // r[impl api.adapter.batching]
+    fn read_facts_batch(
+        &self,
+        blob_shas: &[&[u8]],
+        analyzer_id: i64,
+    ) -> Result<std::collections::HashMap<Vec<u8>, CachedFacts>, CacheError>;
+
     // r[impl cache.schema.version-table]
     fn schema_version(&self) -> Result<i64, CacheError>;
 
@@ -331,6 +343,15 @@ impl CacheReader for Cache {
     ) -> Result<Option<CachedFacts>, CacheError> {
         let conn = self.conn.lock().unwrap();
         backend::read_facts_row(&conn, blob_sha, analyzer_id)
+    }
+
+    fn read_facts_batch(
+        &self,
+        blob_shas: &[&[u8]],
+        analyzer_id: i64,
+    ) -> Result<std::collections::HashMap<Vec<u8>, CachedFacts>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        backend::read_facts_batch(&conn, blob_shas, analyzer_id)
     }
 
     fn schema_version(&self) -> Result<i64, CacheError> {

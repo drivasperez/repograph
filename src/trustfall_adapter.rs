@@ -740,15 +740,39 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 _ => Box::new(std::iter::empty()),
             }),
             ("File", edge) if is_code_decl_edge(edge) => {
+                // r[impl api.adapter.batching]
+                //
+                // Collect the full context batch once so we can fetch facts for every
+                // file's blob in a single set of SQL queries (one per fact-kind table),
+                // rather than paying N×K round-trips for N files across K fact kinds.
                 let model = model.clone();
                 let edge = edge.to_string();
-                resolve_neighbors_with(contexts, move |v| match v {
-                    Vertex::File { rev, row } => match model.facts_for(&row.path, &row.blob_sha) {
-                        Ok(arc) => file_code_decl_edge(rev.clone(), row.clone(), &arc, &edge),
-                        Err(_) => Box::new(std::iter::empty()),
-                    },
-                    _ => Box::new(std::iter::empty()),
-                })
+                let collected: Vec<_> = contexts.collect();
+                let blobs: Vec<gix::ObjectId> = collected
+                    .iter()
+                    .filter_map(|ctx| match ctx.active_vertex() {
+                        Some(Vertex::File { row, .. }) => Some(row.blob_sha),
+                        _ => None,
+                    })
+                    .collect();
+                let _ = model.prefetch_facts_for_blobs(&blobs);
+                Box::new(collected.into_iter().map(move |ctx| {
+                    let iter: VertexIterator<'a, Vertex> = match ctx.active_vertex() {
+                        Some(Vertex::File { rev, row }) => match model
+                            .facts_for(&row.path, &row.blob_sha)
+                        {
+                            Ok(arc) => file_code_decl_edge(
+                                rev.clone(),
+                                row.clone(),
+                                &arc,
+                                &edge,
+                            ),
+                            Err(_) => Box::new(std::iter::empty()),
+                        },
+                        _ => Box::new(std::iter::empty()),
+                    };
+                    (ctx, iter)
+                }))
             }
 
             // ---- File time-travel edges ----

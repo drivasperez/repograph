@@ -8,7 +8,9 @@
 //! [`CacheReader`]: super::CacheReader
 //! [`CacheWriter`]: super::CacheWriter
 
-use duckdb::{Connection, OptionalExt, Transaction, params};
+use std::collections::HashMap;
+
+use duckdb::{Connection, OptionalExt, Transaction, params, params_from_iter};
 
 use crate::analysis::{
     ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
@@ -678,6 +680,457 @@ pub(super) fn read_facts_row(
     facts.exports = read_exports(conn, blob_sha, analyzer_id)?;
     facts.call_sites = read_call_sites(conn, blob_sha, analyzer_id)?;
     Ok(Some(CachedFacts::Parsed(facts)))
+}
+
+/// Batched `read_facts` — issues one SQL query per fact-kind table with
+/// `WHERE blob_sha IN (?, ?, …) AND analyzer_id = ?`, demuxes into per-blob `Facts`.
+/// Returns a map keyed by `blob_sha.to_vec()`; blobs with no `blob_analyses` row are
+/// absent from the result.
+// r[impl api.adapter.batching]
+pub(super) fn read_facts_batch(
+    conn: &Connection,
+    blob_shas: &[&[u8]],
+    analyzer_id: i64,
+) -> Result<HashMap<Vec<u8>, CachedFacts>, CacheError> {
+    if blob_shas.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Headers.
+    let sql_headers = format!(
+        "SELECT blob_sha, parse_status, total_lines, blank_lines, parse_error FROM blob_analyses WHERE analyzer_id = ? AND blob_sha IN ({})",
+        placeholders(blob_shas.len())
+    );
+    let mut stmt = conn.prepare(&sql_headers)?;
+    let mut iter_params: Vec<duckdb::types::Value> = Vec::with_capacity(blob_shas.len() + 1);
+    iter_params.push(duckdb::types::Value::BigInt(analyzer_id));
+    for b in blob_shas {
+        iter_params.push(duckdb::types::Value::Blob(b.to_vec()));
+    }
+    let mut headers: HashMap<Vec<u8>, (String, i64, i64, Option<String>)> = HashMap::new();
+    {
+        let mut rows = stmt.query(params_from_iter(iter_params))?;
+        while let Some(row) = rows.next()? {
+            headers.insert(
+                row.get::<_, Vec<u8>>(0)?,
+                (
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ),
+            );
+        }
+    }
+    if headers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Bucket the blobs: "ok" blobs need fact rows; failed blobs can go straight to the
+    // result map.
+    let mut out: HashMap<Vec<u8>, CachedFacts> = HashMap::with_capacity(headers.len());
+    let mut ok_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut scaffolding: HashMap<Vec<u8>, Facts> = HashMap::new();
+    for (blob, (status, total_lines, blank_lines, error)) in headers {
+        if status != "ok" {
+            out.insert(
+                blob,
+                CachedFacts::Failed {
+                    diagnostic: error.unwrap_or_default(),
+                },
+            );
+        } else {
+            ok_blobs.push(blob.clone());
+            scaffolding.insert(
+                blob,
+                Facts {
+                    total_lines: total_lines as u32,
+                    blank_lines: blank_lines as u32,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    if !ok_blobs.is_empty() {
+        fill_function_decls(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_arrow_functions(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_class_decls_and_methods(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_interface_decls(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_type_alias_decls(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_enum_decls(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_imports_and_named(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_exports_and_children(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+        fill_call_sites(conn, &ok_blobs, analyzer_id, &mut scaffolding)?;
+    }
+    for (blob, facts) in scaffolding {
+        out.insert(blob, CachedFacts::Parsed(facts));
+    }
+    Ok(out)
+}
+
+fn placeholders(n: usize) -> String {
+    (0..n).map(|_| "?").collect::<Vec<_>>().join(",")
+}
+
+fn bind_for_batch(
+    analyzer_id: i64,
+    blobs: &[Vec<u8>],
+) -> Vec<duckdb::types::Value> {
+    let mut v: Vec<duckdb::types::Value> = Vec::with_capacity(blobs.len() + 1);
+    v.push(duckdb::types::Value::BigInt(analyzer_id));
+    for b in blobs {
+        v.push(duckdb::types::Value::Blob(b.clone()));
+    }
+    v
+}
+
+fn fill_function_decls(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line FROM function_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.function_decls.push(FunctionDecl {
+                name: row.get::<_, Option<String>>(1)?,
+                is_exported: row.get::<_, i64>(2)? != 0,
+                is_async: row.get::<_, i64>(3)? != 0,
+                loc: loc_from_row(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_arrow_functions(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, binding_name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line FROM arrow_function_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.arrow_functions.push(ArrowFunctionDecl {
+                binding_name: row.get::<_, Option<String>>(1)?,
+                is_exported: row.get::<_, i64>(2)? != 0,
+                is_async: row.get::<_, i64>(3)? != 0,
+                loc: loc_from_row(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_class_decls_and_methods(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    // Classes.
+    let sql = format!(
+        "SELECT blob_sha, ordinal, name, is_exported, ctor_count, loc_start_byte, loc_end_byte, start_line, end_line FROM class_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    {
+        let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            if let Some(facts) = out.get_mut(&blob) {
+                facts.class_decls.push(ClassDecl {
+                    name: row.get::<_, Option<String>>(2)?,
+                    is_exported: row.get::<_, i64>(3)? != 0,
+                    ctor_count: row.get::<_, i64>(4)? as u32,
+                    loc: loc_from_row(row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?),
+                    methods: Vec::new(),
+                });
+            }
+        }
+    }
+    // Methods: one more query.
+    let sql = format!(
+        "SELECT blob_sha, class_ordinal, name, is_static, kind, loc_start_byte, loc_end_byte, start_line, end_line FROM methods WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, class_ordinal, method_ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        let class_ord = row.get::<_, i64>(1)? as usize;
+        if let Some(facts) = out.get_mut(&blob)
+            && let Some(cls) = facts.class_decls.get_mut(class_ord)
+        {
+            cls.methods.push(Method {
+                name: row.get::<_, String>(2)?,
+                is_static: row.get::<_, i64>(3)? != 0,
+                kind: method_kind_from_code(row.get::<_, i64>(4)?),
+                loc: loc_from_row(row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_interface_decls(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM interface_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.interface_decls.push(InterfaceDecl {
+                name: row.get::<_, String>(1)?,
+                is_exported: row.get::<_, i64>(2)? != 0,
+                loc: loc_from_row(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_type_alias_decls(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM type_alias_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.type_alias_decls.push(TypeAliasDecl {
+                name: row.get::<_, String>(1)?,
+                is_exported: row.get::<_, i64>(2)? != 0,
+                loc: loc_from_row(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_enum_decls(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM enum_decls WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.enum_decls.push(EnumDecl {
+                name: row.get::<_, String>(1)?,
+                is_exported: row.get::<_, i64>(2)? != 0,
+                loc: loc_from_row(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_imports_and_named(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    {
+        let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            if let Some(facts) = out.get_mut(&blob) {
+                facts.imports.push(Import {
+                    specifier: row.get::<_, String>(2)?,
+                    is_type_only: row.get::<_, i64>(3)? != 0,
+                    named_imports: Vec::new(),
+                    has_default: row.get::<_, i64>(4)? != 0,
+                    has_namespace: row.get::<_, i64>(5)? != 0,
+                    loc: loc_from_row(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?),
+                });
+            }
+        }
+    }
+    let sql = format!(
+        "SELECT blob_sha, import_ordinal, local_name, imported_name, is_type_only FROM named_imports WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, import_ordinal, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        let import_ord = row.get::<_, i64>(1)? as usize;
+        if let Some(facts) = out.get_mut(&blob)
+            && let Some(imp) = facts.imports.get_mut(import_ord)
+        {
+            imp.named_imports.push(NamedImport {
+                local: row.get::<_, String>(2)?,
+                imported: row.get::<_, String>(3)?,
+                is_type_only: row.get::<_, i64>(4)? != 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_exports_and_children(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    // Exports.
+    let sql = format!(
+        "SELECT blob_sha, ordinal, kind_code, primary_name, source_specifier, alias, loc_start_byte, loc_end_byte, start_line, end_line FROM exports WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    // We need to track per-blob ordinal → export index so children can hydrate.
+    let mut export_index: HashMap<(Vec<u8>, i64), (usize, i64)> = HashMap::new();
+    {
+        let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            let ordinal: i64 = row.get(1)?;
+            let kind_code: i64 = row.get(2)?;
+            let primary_name: Option<String> = row.get(3)?;
+            let source_specifier: Option<String> = row.get(4)?;
+            let alias: Option<String> = row.get(5)?;
+            let loc = loc_from_row(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?);
+            if let Some(facts) = out.get_mut(&blob) {
+                let kind = match kind_code {
+                    1 => ExportKind::Default { name: primary_name },
+                    2 => ExportKind::ReExportAll {
+                        source: source_specifier.unwrap_or_default(),
+                        alias,
+                    },
+                    3 => ExportKind::ReExportNamed {
+                        source: source_specifier.unwrap_or_default(),
+                        specifiers: Vec::new(),
+                    },
+                    4 => ExportKind::TypeScriptAssignment,
+                    5 => ExportKind::TypeScriptNamespace {
+                        name: primary_name.unwrap_or_default(),
+                    },
+                    _ => ExportKind::Named { names: Vec::new() },
+                };
+                let idx = facts.exports.len();
+                facts.exports.push(Export { kind, loc });
+                export_index.insert((blob, ordinal), (idx, kind_code));
+            }
+        }
+    }
+    // Named children.
+    let sql = format!(
+        "SELECT blob_sha, export_ordinal, name FROM export_names WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, export_ordinal, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    {
+        let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            let export_ord: i64 = row.get(1)?;
+            let name: String = row.get(2)?;
+            if let Some((idx, _kind)) = export_index.get(&(blob.clone(), export_ord))
+                && let Some(facts) = out.get_mut(&blob)
+                && let Some(ExportKind::Named { names }) =
+                    facts.exports.get_mut(*idx).map(|e| &mut e.kind)
+            {
+                names.push(name);
+            }
+        }
+    }
+    // Re-export specifiers.
+    let sql = format!(
+        "SELECT blob_sha, export_ordinal, local, exported, is_type_only FROM export_re_export_specifiers WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, export_ordinal, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        let export_ord: i64 = row.get(1)?;
+        let local: String = row.get(2)?;
+        let exported: String = row.get(3)?;
+        let is_type_only = row.get::<_, i64>(4)? != 0;
+        if let Some((idx, _kind)) = export_index.get(&(blob.clone(), export_ord))
+            && let Some(facts) = out.get_mut(&blob)
+            && let Some(ExportKind::ReExportNamed { specifiers, .. }) =
+                facts.exports.get_mut(*idx).map(|e| &mut e.kind)
+        {
+            specifiers.push(ReExportSpecifier {
+                local,
+                exported,
+                is_type_only,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fill_call_sites(
+    conn: &Connection,
+    blobs: &[Vec<u8>],
+    analyzer_id: i64,
+    out: &mut HashMap<Vec<u8>, Facts>,
+) -> Result<(), CacheError> {
+    let sql = format!(
+        "SELECT blob_sha, caller_ordinal, receiver_syntax, method_name, line, col, call_kind_hint FROM call_sites WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        placeholders(blobs.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_for_batch(analyzer_id, blobs)))?;
+    while let Some(row) = rows.next()? {
+        let blob: Vec<u8> = row.get(0)?;
+        if let Some(facts) = out.get_mut(&blob) {
+            facts.call_sites.push(CallSiteRecord {
+                caller_ordinal: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                receiver_syntax: row.get::<_, Option<String>>(2)?,
+                method_name: row.get::<_, String>(3)?,
+                line: row.get::<_, i64>(4)? as u32,
+                column: row.get::<_, i64>(5)? as u32,
+                call_kind_hint: call_kind_hint_from_text(row.get::<_, String>(6)?.as_str()),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_call_sites(

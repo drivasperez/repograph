@@ -252,9 +252,55 @@ impl RepographModel {
     }
 
     /// Trait-dispatched read access to the cache. Downstream layers prefer this over the
-    /// concrete [`Cache`] so they stay decoupled from the current SQLite backend.
+    /// concrete [`Cache`] so they stay decoupled from the current backend.
     pub fn cache_reader(&self) -> &Arc<dyn CacheReader + Send + Sync> {
         &self.cache_reader
+    }
+
+    /// Prefetch analysis facts for a set of blobs in one round-trip per fact-kind table
+    /// and populate the in-process memo with the result. Subsequent `facts_for` calls
+    /// for any of these blobs hit the memo without touching the cache. This is the
+    /// primitive that the Trustfall adapter uses to satisfy
+    /// `r[api.adapter.batching]` for file code-decl edges.
+    // r[impl api.adapter.batching]
+    pub fn prefetch_facts_for_blobs(&self, blobs: &[ObjectId]) -> Result<(), ModelError> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        // Filter out blobs already in memo; batch only the rest.
+        let mut missing: Vec<&[u8]> = Vec::new();
+        {
+            let memo = self.facts_memo.lock().unwrap();
+            for b in blobs {
+                if !memo.contains_key(b) {
+                    missing.push(b.as_slice());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let batch = self
+            .cache_reader
+            .read_facts_batch(&missing, self.analyzer_id)?;
+        // Populate memo. Blobs absent from the batch result are treated as cache misses;
+        // future `facts_for` calls will parse + store them on demand.
+        let mut memo = self.facts_memo.lock().unwrap();
+        for b in blobs {
+            if memo.contains_key(b) {
+                continue;
+            }
+            match batch.get(b.as_slice()) {
+                Some(CachedFacts::Parsed(f)) => {
+                    memo.insert(*b, Arc::new(Some(f.clone())));
+                }
+                Some(CachedFacts::Failed { .. }) => {
+                    memo.insert(*b, Arc::new(None));
+                }
+                None => {} // leave to facts_for
+            }
+        }
+        Ok(())
     }
 
     pub fn repo(&self) -> &Repository {

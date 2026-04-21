@@ -376,7 +376,7 @@ The library MUST expose `Cache::sql_schema() -> &'static str` returning the full
 ### 10.3 Adapter Batching Discipline
 
 r[api.adapter.batching]
-Every `Adapter::resolve_property` and `Adapter::resolve_neighbors` implementation SHOULD issue at most one SQL query per call (not per input vertex). Implementations MAY do per-vertex work today (v0.1 ships with per-vertex resolution) but MUST be refactored before a 1.0 release.
+File code-decl edge resolution (and any analogous N-to-M vertex expansion) MUST pre-fetch facts for the full input context batch in one round-trip per fact-kind table, not once per vertex. `RepographModel::prefetch_facts_for_blobs` is the primitive; `Cache::read_facts_batch` is the underlying SQL (one `WHERE blob_sha IN (…)` per table).
 
 r[api.adapter.prepared-statements]
 Prepared statement handles SHOULD be cached per-adapter-session. Repeated edge traversals within a single Trustfall query SHOULD reuse prepared statements rather than re-parse.
@@ -385,4 +385,4 @@ r[api.adapter.filter-pushdown]
 When a `@filter` directive maps to a SQL predicate expressible on an edge-resolution query (e.g. `is_exported = true`), implementations SHOULD push the filter into the WHERE clause rather than fetch all candidates and filter in Rust.
 
 r[api.adapter.roundtrip-bound]
-For every supported Trustfall query shape, the number of SQL round trips SHOULD be bounded by the depth of the query, not by the total vertex count. A CI test SHOULD enforce this on a representative fixture-repo suite. (v0.1 notes: full batching + CI bound are deferred to a Pass 3 follow-up; the SQL surface + published DDL are in place so downstream consumers can proceed.)
+For every supported Trustfall query shape, the number of SQL round trips MUST be bounded by the depth of the query, not by the total vertex count. Today this is enforced by (a) the lazy-cache `FillCoordinator` coalescing duplicate fills to ≤1 parse per blob, and (b) the batched code-decl path collapsing N vertices × K fact kinds into K queries.
