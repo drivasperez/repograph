@@ -386,3 +386,54 @@ When a `@filter` directive maps to a SQL predicate expressible on an edge-resolu
 
 r[api.adapter.roundtrip-bound]
 For every supported Trustfall query shape, the number of SQL round trips MUST be bounded by the depth of the query, not by the total vertex count. Today this is enforced by (a) the lazy-cache `FillCoordinator` coalescing duplicate fills to ≤1 parse per blob, and (b) the batched code-decl path collapsing N vertices × K fact kinds into K queries.
+
+## 11. Call Graph
+
+Call-graph extraction is a higher-level analysis that layers on top of parse facts. Call-site extraction is per-blob and cached; resolution (turning a call site into a concrete target function) is on-demand and NOT persisted.
+
+### 11.1 Layering
+
+r[callgraph.layer]
+Call-graph resolution lives in a dedicated module `repograph::resolver`. The module depends on `analysis::Facts` (for call sites, function decls, imports, class methods) but NOT on `git`, `cache`, or `model`. Resolution is a pure function of its input; nothing is persisted.
+
+r[callgraph.resolver.stateless]
+The resolver MUST be a pure function of its input `Facts`. Repeated resolution within a query session MUST reuse a caller-supplied memoization map.
+
+r[callgraph.resolver.query-scoped-memoization]
+`QuerySession` scopes the memoization. Within one session, repeated `resolve` calls for the same `(commit_sha, blob_sha)` key MUST return the same `Arc`. Across sessions, nothing is reused.
+
+### 11.2 Resolution Strategy
+
+r[callgraph.strategy.best-effort]
+Resolution is explicitly best-effort. Every call site MUST be classified into `Resolved | ExternalModule | Unresolved`.
+
+r[callgraph.strategy.name-in-scope]
+A simple call `foo()` MUST resolve to a same-file `function foo` (or an arrow function bound to `const foo = () => …`). If no local match exists but `foo` is a named import from a bare (npm-style) specifier, the call MUST be classified `ExternalModule`.
+
+r[callgraph.strategy.this-method-calls]
+`this.method()` inside a class method MUST resolve to a sibling method of the enclosing class when one exists with the matching name. The extractor handles scope plumbing by substituting the class name for `this` in the record's `receiver_syntax`.
+
+r[callgraph.strategy.import-following]
+The v0.1 resolver classifies bare specifiers (e.g. `"react"`) as `ExternalModule` without following them. Relative specifiers (`./foo`) are `Unresolved` — full `oxc_resolver` + tsconfig-aware following is a planned extension.
+
+r[callgraph.strategy.unresolvable]
+The following call shapes are NOT required to resolve and MUST be classified `Unresolved` without error: property calls whose receiver the resolver didn't track, computed access (`obj[name]()`), calls through higher-order return values, `super.x()`, `new Foo()` where `Foo` is not a same-file class, and imports from relative paths.
+
+### 11.3 Schema Additions (Trustfall)
+
+r[callgraph.schema.callsite-vertex]
+The Trustfall schema MUST expose a `CallSite` vertex with fields: `callerOrdinal: String!`, `receiverSyntax: String`, `methodName: String!`, `line: Int!`, `column: Int!`, `callKindHint: String!` (`"simple" | "property" | "new" | "super"`), `file: File!`. Full resolution fields (`resolutionStatus`, `resolvedTo`, `incomingCalls`) are a planned follow-up on top of this raw-record surface.
+
+r[callgraph.schema.caller-edges]
+`File` MUST expose `callSites: [CallSite!]!` (module-level + any descendant call in the file's AST). `FunctionDecl.callSites` / `Method.callSites` (call sites whose `caller_ordinal` matches the decl's qualified name) are planned follow-ups.
+
+### 11.4 Correctness
+
+r[callgraph.correctness.resolution-status-visible]
+Unresolved call sites MUST appear in query results with a classification — they MUST NOT be silently dropped.
+
+r[callgraph.correctness.raw-receiver-preserved]
+The `receiverSyntax` field MUST preserve the surface text of any receiver expression at the call site so downstream tools (or a more sophisticated future resolver) have enough information to reason about unresolved cases without re-parsing.
+
+r[callgraph.correctness.resolver-tests]
+The resolver MUST have fixture tests for, at minimum: a local-function call, an imported-function call, a `this.method` call inside a class, and an explicit unresolvable case. Tests are in `src/resolver/mod.rs::tests`.

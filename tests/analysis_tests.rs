@@ -327,6 +327,90 @@ fn analyzer_descriptor_records_parser_version() {
     assert!(!desc.parser_version.is_empty());
 }
 
+// r[verify analysis.facts.call-sites]
+#[test]
+fn call_sites_are_extracted_with_caller_ordinals() {
+    use repograph::analysis::CallKindHint;
+
+    let src = r#"
+function top() {
+    helper();
+    obj.foo();
+    return new Worker(42);
+}
+
+class Service {
+    run() {
+        this.helper();
+        return super.setup();
+    }
+}
+"#;
+    let f = facts("call.ts", src);
+    let mut by_caller: std::collections::BTreeMap<String, Vec<(String, String, CallKindHint)>> =
+        std::collections::BTreeMap::new();
+    for cs in &f.call_sites {
+        by_caller
+            .entry(cs.caller_ordinal.clone())
+            .or_default()
+            .push((
+                cs.receiver_syntax.clone().unwrap_or_default(),
+                cs.method_name.clone(),
+                cs.call_kind_hint,
+            ));
+    }
+
+    let top = by_caller.get("top").expect("top caller missing");
+    assert!(top.contains(&(
+        "".to_string(),
+        "helper".into(),
+        CallKindHint::Simple
+    )));
+    assert!(top.contains(&(
+        "obj".to_string(),
+        "foo".into(),
+        CallKindHint::Property
+    )));
+    assert!(top.contains(&(
+        "Worker".to_string(),
+        "constructor".into(),
+        CallKindHint::New
+    )));
+
+    let run = by_caller
+        .get("Service.run")
+        .expect("Service.run caller missing");
+    assert!(run.contains(&(
+        "Service".to_string(),
+        "helper".into(),
+        CallKindHint::Property
+    )));
+    assert!(run.contains(&(
+        "super".to_string(),
+        "setup".into(),
+        CallKindHint::Super
+    )));
+}
+
+// r[verify analysis.facts.call-sites]
+#[test]
+fn call_sites_inside_callback_bodies_are_captured() {
+    let src = r#"
+import { list } from 'x';
+list.forEach(item => {
+    process(item);
+});
+"#;
+    let f = facts("cb.ts", src);
+    let names: Vec<&str> = f
+        .call_sites
+        .iter()
+        .map(|c| c.method_name.as_str())
+        .collect();
+    assert!(names.contains(&"forEach"));
+    assert!(names.contains(&"process"));
+}
+
 // r[verify analysis.failure.parse-errors-captured]
 #[test]
 fn robustness_corpus_never_panics() {

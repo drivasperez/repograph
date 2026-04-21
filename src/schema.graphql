@@ -87,6 +87,7 @@ type File {
     enumDecls: [EnumDecl!]!
     imports: [Import!]!
     exports: [Export!]!
+    callSites: [CallSite!]!
 
     history: [FileChange!]!
     atRevision(sha: String!): File
@@ -184,5 +185,23 @@ type Export {
     names: String!
     startLine: Int!
     endLine: Int!
+    file: File!
+}
+
+# Raw call-site record as extracted by the analyzer. Resolution
+# (`CallResolutionStatus`, `resolvedTo`, `incomingCalls`) is a planned follow-up; v0.1
+# exposes only the unresolved record so downstream tools can work with call sites
+# immediately.
+type CallSite {
+    # Qualified name of the enclosing function/method; `<module>` for module-level calls.
+    callerOrdinal: String!
+    # Surface text of any receiver expression (e.g. `foo.bar`, `this`). Null for bare calls.
+    receiverSyntax: String
+    # The name being called (function name, or method name for member-access calls).
+    methodName: String!
+    line: Int!
+    column: Int!
+    # Coarse shape hint: "simple" | "property" | "new" | "super".
+    callKindHint: String!
     file: File!
 }

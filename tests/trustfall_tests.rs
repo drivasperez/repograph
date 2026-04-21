@@ -395,6 +395,47 @@ fn two_files_with_same_blob_sha_produce_equivalent_facts() {
     assert_eq!(by_path["a/x.ts"], by_path["b/x.ts"]);
 }
 
+// r[verify callgraph.schema.callsite-vertex]
+#[test]
+fn call_sites_appear_on_file_edge() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/x.ts",
+        "export function top() { helper(); obj.foo(); new Worker(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                callSites {
+                    caller: callerOrdinal @output
+                    receiver: receiverSyntax @output
+                    method: methodName @output
+                    kind: callKindHint @output
+                }
+            }
+        }
+        "#,
+    );
+    // We expect at least helper (Simple), obj.foo (Property), Worker.constructor (New).
+    let kinds: Vec<String> = rows.iter().map(|r| field_str(r, "kind")).collect();
+    assert!(kinds.contains(&"simple".to_string()));
+    assert!(kinds.contains(&"property".to_string()));
+    assert!(kinds.contains(&"new".to_string()));
+    let methods: Vec<String> = rows.iter().map(|r| field_str(r, "method")).collect();
+    assert!(methods.contains(&"helper".to_string()));
+    assert!(methods.contains(&"foo".to_string()));
+    assert!(methods.contains(&"constructor".to_string()));
+    // Caller ordinal is the enclosing function for every call.
+    for row in &rows {
+        assert_eq!(field_str(row, "caller"), "top");
+    }
+}
+
 // r[verify correctness.no-order-assumptions]
 #[test]
 fn adapter_invariants_hold() {

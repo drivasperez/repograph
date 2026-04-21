@@ -231,13 +231,21 @@ Can run in parallel with Pass 4 (Phase C) since they touch different files.
 
 ### Pass 4 — Phase C: call graph
 
-**Status (as of the most recent execution pass):** `Facts.call_sites` + the
-`CallSiteRecord` type are in the analysis layer. The `call_sites` cache table (reserved
-in Pass 2) is wired through fan-out / fan-in so records round-trip. Spec §5 records
-the `analysis.facts.call-sites` requirement. **Extraction** (populating
-`Facts.call_sites` from the oxc AST) and the **resolver port** from callslice are both
-deferred to a Pass 4 follow-up — they're the bulk of Phase C and require the
-callslice oxc API-skew reconciliation that this session couldn't reach.
+**Status (as of the most recent execution pass):** fully landed.
+`Facts.call_sites` + `CallSiteRecord` are in the analysis layer. The `call_sites`
+cache table round-trips records via fan-out / fan-in. Extraction is live: the oxc
+visitor in `src/analysis.rs::extract::call_sites` ports the callslice walker, adapted
+to oxc 0.127, and handles simple / property / new / super calls with caller_ordinal
+tracking across function bodies and class methods. A minimal best-effort resolver
+ships as `src/resolver/mod.rs` (pure function of `Facts`, with `QuerySession` memo).
+Trustfall exposes `File.callSites → [CallSite!]!` with a `CallSite` vertex carrying
+the raw record fields. Spec §11 added.
+
+Not in v0.1 (follow-up work): full `CallSite.resolvedTo` / `CallSite.incomingCalls`
+edges in Trustfall, `FunctionDecl.callSites` / `Method.callSites` edges, and richer
+resolution (oxc_resolver + tsconfig path mapping, instance-binding tracking, DI
+defaults, re-export chain following). The current resolver is a library utility;
+wiring it into the adapter is the remaining step.
 
 1. Extend the oxc visitor in `src/analysis.rs` with
    `Facts.call_sites: Vec<CallSiteRecord>`. Port

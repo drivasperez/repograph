@@ -376,6 +376,16 @@ impl LineIndex {
         }
     }
 
+    /// 1-indexed column for `byte_offset`. Columns count bytes, not codepoints — fine
+    /// for diagnostics but don't treat this as a Unicode column.
+    pub(crate) fn column_for(&self, byte_offset: u32) -> u32 {
+        let line_idx = match self.starts.binary_search(&byte_offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        byte_offset - self.starts[line_idx] + 1
+    }
+
     pub(crate) fn loc(&self, span: oxc_span::Span) -> Loc {
         let end_probe = if span.end > span.start {
             span.end - 1
@@ -404,6 +414,10 @@ mod extract {
         for stmt in &program.body {
             visit_top_level(stmt, false, lines, &mut facts);
         }
+        // Second pass: call-site extraction recurses into function / method / arrow
+        // bodies with the enclosing-function qualified name as `caller_ordinal`.
+        // r[impl analysis.facts.call-sites]
+        call_sites::extract(program, lines, &mut facts.call_sites);
         facts
     }
 
@@ -731,6 +745,513 @@ mod extract {
         match pattern {
             BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
             _ => None,
+        }
+    }
+
+    // --- Call-site extraction -----------------------------------------------------------
+    //
+    // Ported from callslice/src/parser/call_sites.rs (~366 LOC) with oxc 0.113 → 0.127
+    // API adjustments inline. The walker stops at nested function/class declarations so
+    // each inner function generates its own call-site list under its own caller ordinal;
+    // callbacks passed as arguments are visited inline (that's the callslice heuristic
+    // and it matches repograph's "caller is the enclosing named scope" model).
+
+    pub(super) mod call_sites {
+        use super::*;
+
+        pub(super) fn extract<'a>(
+            program: &Program<'a>,
+            lines: &LineIndex,
+            out: &mut Vec<CallSiteRecord>,
+        ) {
+            for stmt in &program.body {
+                visit_top_level_stmt(stmt, "<module>", lines, out);
+            }
+        }
+
+        fn visit_top_level_stmt<'a>(
+            stmt: &Statement<'a>,
+            module_caller: &str,
+            lines: &LineIndex,
+            out: &mut Vec<CallSiteRecord>,
+        ) {
+            match stmt {
+                Statement::FunctionDeclaration(func) => {
+                    let caller = func
+                        .id
+                        .as_ref()
+                        .map(|id| id.name.to_string())
+                        .unwrap_or_else(|| "<anonymous>".into());
+                    if let Some(body) = &func.body {
+                        for s in &body.statements {
+                            walk_statement(s, out, lines, &caller, None);
+                        }
+                    }
+                }
+                Statement::ClassDeclaration(class) => {
+                    walk_class_body(class, lines, out);
+                }
+                Statement::VariableDeclaration(var_decl) => {
+                    for declarator in &var_decl.declarations {
+                        if let Some(init) = &declarator.init {
+                            let caller =
+                                binding_pattern_name(&declarator.id).unwrap_or_else(|| {
+                                    module_caller.to_string()
+                                });
+                            walk_expression(init, out, lines, &caller, None);
+                        }
+                    }
+                }
+                Statement::ExportNamedDeclaration(ex) => {
+                    if let Some(decl) = &ex.declaration {
+                        match decl {
+                            Declaration::FunctionDeclaration(func) => {
+                                let caller = func
+                                    .id
+                                    .as_ref()
+                                    .map(|id| id.name.to_string())
+                                    .unwrap_or_else(|| "<anonymous>".into());
+                                if let Some(body) = &func.body {
+                                    for s in &body.statements {
+                                        walk_statement(s, out, lines, &caller, None);
+                                    }
+                                }
+                            }
+                            Declaration::ClassDeclaration(class) => {
+                                walk_class_body(class, lines, out);
+                            }
+                            Declaration::VariableDeclaration(var_decl) => {
+                                for declarator in &var_decl.declarations {
+                                    if let Some(init) = &declarator.init {
+                                        let caller =
+                                            binding_pattern_name(&declarator.id)
+                                                .unwrap_or_else(|| module_caller.to_string());
+                                        walk_expression(init, out, lines, &caller, None);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(ex) => {
+                    use oxc_ast::ast::ExportDefaultDeclarationKind;
+                    match &ex.declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                            if let Some(body) = &func.body {
+                                let caller = func
+                                    .id
+                                    .as_ref()
+                                    .map(|id| id.name.to_string())
+                                    .unwrap_or_else(|| "default".into());
+                                for s in &body.statements {
+                                    walk_statement(s, out, lines, &caller, None);
+                                }
+                            }
+                        }
+                        ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                            walk_class_body(class, lines, out);
+                        }
+                        _ => {
+                            if let Some(expr) = ex.declaration.as_expression() {
+                                walk_expression(expr, out, lines, "default", None);
+                            }
+                        }
+                    }
+                }
+                // Module-level expressions get `<module>` as caller.
+                other => walk_statement(other, out, lines, module_caller, None),
+            }
+        }
+
+        fn walk_class_body<'a>(
+            class: &Class<'a>,
+            lines: &LineIndex,
+            out: &mut Vec<CallSiteRecord>,
+        ) {
+            let class_name = class.id.as_ref().map(|id| id.name.to_string());
+            let class_name_str = class_name.as_deref().unwrap_or("<anonymous-class>");
+            for element in &class.body.body {
+                if let ClassElement::MethodDefinition(method) = element {
+                    let method_name = property_key_name(&method.key)
+                        .unwrap_or_else(|| "<anonymous>".into());
+                    let caller = format!("{class_name_str}.{method_name}");
+                    if let Some(body) = &method.value.body {
+                        for s in &body.statements {
+                            walk_statement(s, out, lines, &caller, Some(class_name_str));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn walk_statement<'a>(
+            stmt: &Statement<'a>,
+            out: &mut Vec<CallSiteRecord>,
+            lines: &LineIndex,
+            caller: &str,
+            class_name: Option<&str>,
+        ) {
+            match stmt {
+                Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_) => {}
+                Statement::ExpressionStatement(s) => {
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                Statement::ReturnStatement(s) => {
+                    if let Some(arg) = &s.argument {
+                        walk_expression(arg, out, lines, caller, class_name);
+                    }
+                }
+                Statement::VariableDeclaration(s) => {
+                    for d in &s.declarations {
+                        if let Some(init) = &d.init {
+                            walk_expression(init, out, lines, caller, class_name);
+                        }
+                    }
+                }
+                Statement::IfStatement(s) => {
+                    walk_expression(&s.test, out, lines, caller, class_name);
+                    walk_statement(&s.consequent, out, lines, caller, class_name);
+                    if let Some(alt) = &s.alternate {
+                        walk_statement(alt, out, lines, caller, class_name);
+                    }
+                }
+                Statement::BlockStatement(s) => {
+                    for inner in &s.body {
+                        walk_statement(inner, out, lines, caller, class_name);
+                    }
+                }
+                Statement::ForStatement(s) => {
+                    if let Some(init) = &s.init {
+                        match init {
+                            ForStatementInit::VariableDeclaration(v) => {
+                                for d in &v.declarations {
+                                    if let Some(init) = &d.init {
+                                        walk_expression(init, out, lines, caller, class_name);
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(expr) = init.as_expression() {
+                                    walk_expression(expr, out, lines, caller, class_name);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(test) = &s.test {
+                        walk_expression(test, out, lines, caller, class_name);
+                    }
+                    if let Some(update) = &s.update {
+                        walk_expression(update, out, lines, caller, class_name);
+                    }
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                }
+                Statement::ForInStatement(s) => {
+                    walk_expression(&s.right, out, lines, caller, class_name);
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                }
+                Statement::ForOfStatement(s) => {
+                    walk_expression(&s.right, out, lines, caller, class_name);
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                }
+                Statement::WhileStatement(s) => {
+                    walk_expression(&s.test, out, lines, caller, class_name);
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                }
+                Statement::DoWhileStatement(s) => {
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                    walk_expression(&s.test, out, lines, caller, class_name);
+                }
+                Statement::SwitchStatement(s) => {
+                    walk_expression(&s.discriminant, out, lines, caller, class_name);
+                    for case in &s.cases {
+                        if let Some(test) = &case.test {
+                            walk_expression(test, out, lines, caller, class_name);
+                        }
+                        for inner in &case.consequent {
+                            walk_statement(inner, out, lines, caller, class_name);
+                        }
+                    }
+                }
+                Statement::TryStatement(s) => {
+                    for inner in &s.block.body {
+                        walk_statement(inner, out, lines, caller, class_name);
+                    }
+                    if let Some(handler) = &s.handler {
+                        for inner in &handler.body.body {
+                            walk_statement(inner, out, lines, caller, class_name);
+                        }
+                    }
+                    if let Some(finalizer) = &s.finalizer {
+                        for inner in &finalizer.body {
+                            walk_statement(inner, out, lines, caller, class_name);
+                        }
+                    }
+                }
+                Statement::ThrowStatement(s) => {
+                    walk_expression(&s.argument, out, lines, caller, class_name);
+                }
+                Statement::LabeledStatement(s) => {
+                    walk_statement(&s.body, out, lines, caller, class_name);
+                }
+                _ => {}
+            }
+        }
+
+        fn walk_expression<'a>(
+            expr: &Expression<'a>,
+            out: &mut Vec<CallSiteRecord>,
+            lines: &LineIndex,
+            caller: &str,
+            class_name: Option<&str>,
+        ) {
+            match expr {
+                Expression::FunctionExpression(_)
+                | Expression::ArrowFunctionExpression(_)
+                | Expression::ClassExpression(_) => {}
+                Expression::CallExpression(call) => {
+                    handle_call(call, out, lines, caller, class_name);
+                }
+                Expression::NewExpression(new_expr) => {
+                    handle_new(new_expr, out, lines, caller, class_name);
+                }
+                Expression::AssignmentExpression(s) => {
+                    walk_expression(&s.right, out, lines, caller, class_name);
+                }
+                Expression::SequenceExpression(s) => {
+                    for e in &s.expressions {
+                        walk_expression(e, out, lines, caller, class_name);
+                    }
+                }
+                Expression::ConditionalExpression(s) => {
+                    walk_expression(&s.test, out, lines, caller, class_name);
+                    walk_expression(&s.consequent, out, lines, caller, class_name);
+                    walk_expression(&s.alternate, out, lines, caller, class_name);
+                }
+                Expression::LogicalExpression(s) => {
+                    walk_expression(&s.left, out, lines, caller, class_name);
+                    walk_expression(&s.right, out, lines, caller, class_name);
+                }
+                Expression::BinaryExpression(s) => {
+                    walk_expression(&s.left, out, lines, caller, class_name);
+                    walk_expression(&s.right, out, lines, caller, class_name);
+                }
+                Expression::UnaryExpression(s) => {
+                    walk_expression(&s.argument, out, lines, caller, class_name);
+                }
+                Expression::AwaitExpression(s) => {
+                    walk_expression(&s.argument, out, lines, caller, class_name);
+                }
+                Expression::YieldExpression(s) => {
+                    if let Some(arg) = &s.argument {
+                        walk_expression(arg, out, lines, caller, class_name);
+                    }
+                }
+                Expression::ParenthesizedExpression(s) => {
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                Expression::TemplateLiteral(s) => {
+                    for e in &s.expressions {
+                        walk_expression(e, out, lines, caller, class_name);
+                    }
+                }
+                Expression::TaggedTemplateExpression(s) => {
+                    walk_expression(&s.tag, out, lines, caller, class_name);
+                    for e in &s.quasi.expressions {
+                        walk_expression(e, out, lines, caller, class_name);
+                    }
+                }
+                Expression::ArrayExpression(s) => {
+                    for elem in &s.elements {
+                        match elem {
+                            ArrayExpressionElement::SpreadElement(spread) => {
+                                walk_expression(&spread.argument, out, lines, caller, class_name);
+                            }
+                            _ => {
+                                if let Some(e) = elem.as_expression() {
+                                    walk_expression(e, out, lines, caller, class_name);
+                                }
+                            }
+                        }
+                    }
+                }
+                Expression::ObjectExpression(s) => {
+                    for prop in &s.properties {
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                walk_expression(&p.value, out, lines, caller, class_name);
+                            }
+                            ObjectPropertyKind::SpreadProperty(spread) => {
+                                walk_expression(&spread.argument, out, lines, caller, class_name);
+                            }
+                        }
+                    }
+                }
+                Expression::StaticMemberExpression(s) => {
+                    walk_expression(&s.object, out, lines, caller, class_name);
+                }
+                Expression::ComputedMemberExpression(s) => {
+                    walk_expression(&s.object, out, lines, caller, class_name);
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                Expression::TSAsExpression(s) => {
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                Expression::TSSatisfiesExpression(s) => {
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                Expression::TSNonNullExpression(s) => {
+                    walk_expression(&s.expression, out, lines, caller, class_name);
+                }
+                _ => {}
+            }
+        }
+
+        fn handle_call<'a>(
+            call: &CallExpression<'a>,
+            out: &mut Vec<CallSiteRecord>,
+            lines: &LineIndex,
+            caller: &str,
+            class_name: Option<&str>,
+        ) {
+            let line = lines.line_for(call.span.start);
+            let column = lines.column_for(call.span.start);
+            match &call.callee {
+                Expression::Identifier(id) => {
+                    out.push(CallSiteRecord {
+                        caller_ordinal: caller.to_string(),
+                        receiver_syntax: None,
+                        method_name: id.name.to_string(),
+                        line,
+                        column,
+                        call_kind_hint: CallKindHint::Simple,
+                    });
+                }
+                Expression::StaticMemberExpression(member) => {
+                    let method_name = member.property.name.to_string();
+                    let (receiver, kind) = match &member.object {
+                        Expression::Identifier(obj_id) => {
+                            (Some(obj_id.name.to_string()), CallKindHint::Property)
+                        }
+                        Expression::ThisExpression(_) => (
+                            // When inside a class method, `this` resolves to the class
+                            // name so the resolver has somewhere to look. Outside a
+                            // class the receiver is left as the literal `this`.
+                            class_name.map(|s| s.to_string()).or(Some("this".into())),
+                            CallKindHint::Property,
+                        ),
+                        Expression::Super(_) => {
+                            (Some("super".into()), CallKindHint::Super)
+                        }
+                        _ => (None, CallKindHint::Property),
+                    };
+                    out.push(CallSiteRecord {
+                        caller_ordinal: caller.to_string(),
+                        receiver_syntax: receiver,
+                        method_name,
+                        line,
+                        column,
+                        call_kind_hint: kind,
+                    });
+                }
+                Expression::Super(_) => {
+                    out.push(CallSiteRecord {
+                        caller_ordinal: caller.to_string(),
+                        receiver_syntax: Some("super".into()),
+                        method_name: class_name.unwrap_or("super").to_string(),
+                        line,
+                        column,
+                        call_kind_hint: CallKindHint::Super,
+                    });
+                }
+                _ => {}
+            }
+            walk_expression(&call.callee, out, lines, caller, class_name);
+            for arg in &call.arguments {
+                match arg {
+                    Argument::SpreadElement(spread) => {
+                        walk_expression(&spread.argument, out, lines, caller, class_name);
+                    }
+                    _ => {
+                        if let Some(arg_expr) = arg.as_expression() {
+                            match arg_expr {
+                                Expression::ArrowFunctionExpression(arrow) => {
+                                    for s in &arrow.body.statements {
+                                        walk_statement(s, out, lines, caller, class_name);
+                                    }
+                                }
+                                Expression::FunctionExpression(func) => {
+                                    if let Some(body) = &func.body {
+                                        for s in &body.statements {
+                                            walk_statement(s, out, lines, caller, class_name);
+                                        }
+                                    }
+                                }
+                                other => {
+                                    walk_expression(other, out, lines, caller, class_name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn handle_new<'a>(
+            new_expr: &NewExpression<'a>,
+            out: &mut Vec<CallSiteRecord>,
+            lines: &LineIndex,
+            caller: &str,
+            class_name: Option<&str>,
+        ) {
+            let line = lines.line_for(new_expr.span.start);
+            let column = lines.column_for(new_expr.span.start);
+            if let Expression::Identifier(id) = &new_expr.callee {
+                out.push(CallSiteRecord {
+                    caller_ordinal: caller.to_string(),
+                    receiver_syntax: Some(id.name.to_string()),
+                    method_name: "constructor".into(),
+                    line,
+                    column,
+                    call_kind_hint: CallKindHint::New,
+                });
+            }
+            for arg in &new_expr.arguments {
+                match arg {
+                    Argument::SpreadElement(spread) => {
+                        walk_expression(&spread.argument, out, lines, caller, class_name);
+                    }
+                    _ => {
+                        if let Some(arg_expr) = arg.as_expression() {
+                            match arg_expr {
+                                Expression::ArrowFunctionExpression(arrow) => {
+                                    for s in &arrow.body.statements {
+                                        walk_statement(s, out, lines, caller, class_name);
+                                    }
+                                }
+                                Expression::FunctionExpression(func) => {
+                                    if let Some(body) = &func.body {
+                                        for s in &body.statements {
+                                            walk_statement(s, out, lines, caller, class_name);
+                                        }
+                                    }
+                                }
+                                other => {
+                                    walk_expression(other, out, lines, caller, class_name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn property_key_name<'a>(key: &PropertyKey<'a>) -> Option<String> {
+            match key {
+                PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+                _ => None,
+            }
         }
     }
 }

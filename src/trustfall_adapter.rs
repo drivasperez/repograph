@@ -16,8 +16,8 @@ use trustfall::provider::{
 };
 
 use crate::analysis::{
-    ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
-    InterfaceDecl, Method, MethodKind, TypeAliasDecl,
+    ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
+    Facts, FunctionDecl, Import, InterfaceDecl, Method, MethodKind, TypeAliasDecl,
 };
 use crate::git::{FileChange as GitFileChange, WalkMode, is_binary_bytes};
 use crate::model::{
@@ -98,6 +98,12 @@ pub enum Vertex {
         file: Arc<FileRow>,
         decl: Arc<Export>,
     },
+    // r[impl callgraph.schema.callsite-vertex]
+    CallSite {
+        rev: Arc<RevisionMeta>,
+        file: Arc<FileRow>,
+        record: Arc<CallSiteRecord>,
+    },
     // r[impl schema.file-change]
     FileChange {
         rev: Arc<RevisionMeta>,
@@ -123,6 +129,7 @@ impl Vertex {
             Vertex::EnumDecl { .. } => "EnumDecl",
             Vertex::Import { .. } => "Import",
             Vertex::Export { .. } => "Export",
+            Vertex::CallSite { .. } => "CallSite",
             Vertex::FileChange { .. } => "FileChange",
         }
     }
@@ -497,6 +504,16 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 let prop = p.to_string();
                 resolve_property_with(contexts, move |v| match v {
                     Vertex::Export { decl, .. } => export_property(decl, &prop),
+                    _ => FieldValue::Null,
+                })
+            }
+
+            // ---- CallSite ----
+            // r[impl callgraph.schema.callsite-vertex]
+            ("CallSite", p) => {
+                let prop = p.to_string();
+                resolve_property_with(contexts, move |v| match v {
+                    Vertex::CallSite { record, .. } => call_site_property(record, &prop),
                     _ => FieldValue::Null,
                 })
             }
@@ -923,7 +940,7 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
             // ---- Back-edges on code-decl vertices ----
             (
                 "FunctionDecl" | "ArrowFunctionDecl" | "ClassDecl" | "InterfaceDecl"
-                | "TypeAliasDecl" | "EnumDecl" | "Method" | "Import" | "Export",
+                | "TypeAliasDecl" | "EnumDecl" | "Method" | "Import" | "Export" | "CallSite",
                 "file",
             ) => resolve_neighbors_with(contexts, |v| match v {
                 Vertex::FunctionDecl { rev, file, .. }
@@ -934,7 +951,8 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 | Vertex::EnumDecl { rev, file, .. }
                 | Vertex::Method { rev, file, .. }
                 | Vertex::Import { rev, file, .. }
-                | Vertex::Export { rev, file, .. } => {
+                | Vertex::Export { rev, file, .. }
+                | Vertex::CallSite { rev, file, .. } => {
                     Box::new(std::iter::once(Vertex::File {
                         rev: rev.clone(),
                         row: file.clone(),
@@ -1175,6 +1193,7 @@ fn is_code_decl_edge(edge: &str) -> bool {
             | "enumDecls"
             | "imports"
             | "exports"
+            | "callSites"
     )
 }
 
@@ -1288,6 +1307,19 @@ fn file_code_decl_edge<'a>(
                     rev: rev.clone(),
                     file: file.clone(),
                     decl: Arc::new(d),
+                })
+                .collect::<Vec<_>>()
+                .into_iter(),
+        ),
+        "callSites" => Box::new(
+            facts
+                .call_sites
+                .clone()
+                .into_iter()
+                .map(move |r| Vertex::CallSite {
+                    rev: rev.clone(),
+                    file: file.clone(),
+                    record: Arc::new(r),
                 })
                 .collect::<Vec<_>>()
                 .into_iter(),
@@ -1445,6 +1477,29 @@ fn file_change_property(c: &GitFileChange, p: &str) -> FieldValue {
     }
 }
 
+fn call_site_property(record: &CallSiteRecord, p: &str) -> FieldValue {
+    match p {
+        "callerOrdinal" => FieldValue::String(record.caller_ordinal.clone().into()),
+        "receiverSyntax" => match &record.receiver_syntax {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
+        "methodName" => FieldValue::String(record.method_name.clone().into()),
+        "line" => FieldValue::Int64(record.line as i64),
+        "column" => FieldValue::Int64(record.column as i64),
+        "callKindHint" => FieldValue::String(
+            match record.call_kind_hint {
+                CallKindHint::Simple => "simple",
+                CallKindHint::Property => "property",
+                CallKindHint::New => "new",
+                CallKindHint::Super => "super",
+            }
+            .into(),
+        ),
+        _ => FieldValue::Null,
+    }
+}
+
 fn export_property(d: &Export, p: &str) -> FieldValue {
     match p {
         "kind" => FieldValue::String(
@@ -1508,6 +1563,7 @@ mod schema_invariant_tests {
             Vertex::EnumDecl { rev, .. } => Some(rev),
             Vertex::Import { rev, .. } => Some(rev),
             Vertex::Export { rev, .. } => Some(rev),
+            Vertex::CallSite { rev, .. } => Some(rev),
             Vertex::FileChange { rev, .. } => Some(rev),
         }
     }
