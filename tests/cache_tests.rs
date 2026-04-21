@@ -1,10 +1,10 @@
 //! Cache layer verification tests.
 
+use repograph::analysis::Facts;
 use repograph::cache::{
-    AnalyzerIdentity, Cache, CacheError, FACTS_FORMAT_VERSION, ParsedBlob,
-    decode_facts, encode_facts,
+    AnalyzerIdentity, Cache, CacheError, CacheReader, CacheWriter, CachedFacts,
+    FACTS_FORMAT_VERSION,
 };
-use serde::{Deserialize, Serialize};
 
 fn analyzer() -> AnalyzerIdentity {
     AnalyzerIdentity {
@@ -30,7 +30,6 @@ fn open_creates_schema_and_is_idempotent() {
         vec![
             "_schema_version".to_string(),
             "analyzers".into(),
-            "file_changes".into(),
             "indexed_commits".into(),
             "parsed_blobs".into(),
             // sqlite_sequence is auto-created because analyzers uses AUTOINCREMENT.
@@ -68,22 +67,30 @@ fn open_refuses_future_schema() {
 // r[verify cache.parsed-blobs.idempotent]
 // r[verify cache.parsed-blobs.facts-format]
 #[test]
-fn parsed_blobs_are_content_addressed_and_idempotent() {
+fn facts_are_content_addressed_and_idempotent() {
     let cache = Cache::open_in_memory().unwrap();
     let analyzer_id = cache.register_analyzer(&analyzer()).unwrap();
 
     let blob = [1u8; 20];
-    cache
-        .put_parsed_blob(&blob, analyzer_id, b"first", None)
-        .unwrap();
+    let first = Facts {
+        total_lines: 42,
+        ..Default::default()
+    };
+    cache.write_facts(&blob, analyzer_id, &first, None).unwrap();
     // Idempotent re-insert — the original facts win (INSERT OR IGNORE).
+    let second = Facts {
+        total_lines: 999,
+        ..Default::default()
+    };
     cache
-        .put_parsed_blob(&blob, analyzer_id, b"second", None)
+        .write_facts(&blob, analyzer_id, &second, None)
         .unwrap();
 
-    let hit: ParsedBlob = cache.get_parsed_blob(&blob, analyzer_id).unwrap().unwrap();
-    assert_eq!(hit.facts, b"first");
-    assert!(hit.parse_error.is_none());
+    let hit = cache.read_facts(&blob, analyzer_id).unwrap().unwrap();
+    match hit {
+        CachedFacts::Parsed(f) => assert_eq!(f.total_lines, 42),
+        other => panic!("expected Parsed, got {other:?}"),
+    }
 
     // Different analyzer_id is a distinct row.
     let analyzer_b = AnalyzerIdentity {
@@ -92,38 +99,33 @@ fn parsed_blobs_are_content_addressed_and_idempotent() {
     };
     let id_b = cache.register_analyzer(&analyzer_b).unwrap();
     assert_ne!(id_b, analyzer_id);
+    let other_facts = Facts {
+        total_lines: 7,
+        ..Default::default()
+    };
     cache
-        .put_parsed_blob(&blob, id_b, b"for-b", None)
+        .write_facts(&blob, id_b, &other_facts, None)
         .unwrap();
-    let hit_b = cache.get_parsed_blob(&blob, id_b).unwrap().unwrap();
-    assert_eq!(hit_b.facts, b"for-b");
+    let hit_b = cache.read_facts(&blob, id_b).unwrap().unwrap();
+    assert!(matches!(hit_b, CachedFacts::Parsed(f) if f.total_lines == 7));
 }
 
-// r[verify cache.parsed-blobs.idempotent]
+// r[verify cache.parsed-blobs.facts-format]
 #[test]
-fn get_or_compute_invokes_closure_once() {
+fn parse_failure_round_trips() {
     let cache = Cache::open_in_memory().unwrap();
     let aid = cache.register_analyzer(&analyzer()).unwrap();
 
-    let calls = std::cell::Cell::new(0u32);
-    let blob = [7u8; 20];
-    let first = cache
-        .get_or_compute(&blob, aid, || {
-            calls.set(calls.get() + 1);
-            Ok((b"computed".to_vec(), None))
-        })
+    let blob = [9u8; 20];
+    cache
+        .write_facts(&blob, aid, &Facts::default(), Some("syntax error"))
         .unwrap();
-    assert_eq!(first.facts, b"computed");
-    assert_eq!(calls.get(), 1);
 
-    let again = cache
-        .get_or_compute(&blob, aid, || {
-            calls.set(calls.get() + 1);
-            Ok((b"should not run".to_vec(), None))
-        })
-        .unwrap();
-    assert_eq!(again.facts, b"computed");
-    assert_eq!(calls.get(), 1, "closure must not run on cache hit");
+    let hit = cache.read_facts(&blob, aid).unwrap().unwrap();
+    match hit {
+        CachedFacts::Failed { diagnostic } => assert_eq!(diagnostic, "syntax error"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
 }
 
 // r[verify cache.resumable.commit-status]
@@ -140,33 +142,35 @@ fn indexed_commits_roundtrip() {
 // r[verify cache.resumable.no-partial-rows]
 #[test]
 fn rolled_back_batch_leaves_no_trace() {
-    let mut cache = Cache::open_in_memory().unwrap();
+    let cache = Cache::open_in_memory().unwrap();
     let aid = cache.register_analyzer(&analyzer()).unwrap();
     let sha = [0x42u8; 20];
     let blob = [0x11u8; 20];
+    let facts = Facts {
+        total_lines: 5,
+        ..Default::default()
+    };
 
     {
         let tx = cache.begin_batch().unwrap();
-        tx.put_parsed_blob(&blob, aid, b"partial", None).unwrap();
+        tx.write_facts(&blob, aid, &facts, None).unwrap();
         tx.mark_commit_indexed(&sha).unwrap();
         tx.rollback().unwrap();
     }
 
     assert!(!cache.is_commit_indexed(&sha).unwrap());
-    assert!(cache.get_parsed_blob(&blob, aid).unwrap().is_none());
+    assert!(cache.read_facts(&blob, aid).unwrap().is_none());
 
     // A committed batch, by contrast, persists both.
     {
         let tx = cache.begin_batch().unwrap();
-        tx.put_parsed_blob(&blob, aid, b"ok", None).unwrap();
+        tx.write_facts(&blob, aid, &facts, None).unwrap();
         tx.mark_commit_indexed(&sha).unwrap();
         tx.commit().unwrap();
     }
     assert!(cache.is_commit_indexed(&sha).unwrap());
-    assert_eq!(
-        cache.get_parsed_blob(&blob, aid).unwrap().unwrap().facts,
-        b"ok"
-    );
+    let hit = cache.read_facts(&blob, aid).unwrap().unwrap();
+    assert!(matches!(hit, CachedFacts::Parsed(f) if f.total_lines == 5));
 }
 
 // r[verify cache.resumable.no-partial-rows]
@@ -174,35 +178,18 @@ fn rolled_back_batch_leaves_no_trace() {
 fn drop_without_commit_rolls_back_batch() {
     // Simulate "process crashed mid-batch": drop the tx without committing and observe
     // that none of its writes persist.
-    let mut cache = Cache::open_in_memory().unwrap();
+    let cache = Cache::open_in_memory().unwrap();
     let aid = cache.register_analyzer(&analyzer()).unwrap();
     let sha = [0x33u8; 20];
     let blob = [0x55u8; 20];
     {
         let tx = cache.begin_batch().unwrap();
-        tx.put_parsed_blob(&blob, aid, b"crash", None).unwrap();
+        tx.write_facts(&blob, aid, &Facts::default(), None).unwrap();
         tx.mark_commit_indexed(&sha).unwrap();
-        // tx dropped without commit — rusqlite rolls it back.
+        // tx dropped without commit — Drop impl rolls it back.
     }
     assert!(!cache.is_commit_indexed(&sha).unwrap());
-    assert!(cache.get_parsed_blob(&blob, aid).unwrap().is_none());
-}
-
-// r[verify cache.parsed-blobs.facts-format]
-#[test]
-fn bincode_roundtrip_is_lossless() {
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct Facts {
-        names: Vec<String>,
-        total_lines: u32,
-    }
-    let facts = Facts {
-        names: vec!["a".into(), "b".into()],
-        total_lines: 42,
-    };
-    let bytes = encode_facts(&facts).unwrap();
-    let decoded: Facts = decode_facts(&bytes).unwrap();
-    assert_eq!(decoded, facts);
+    assert!(cache.read_facts(&blob, aid).unwrap().is_none());
 }
 
 // r[verify analysis.parser.version-recorded]
@@ -232,10 +219,11 @@ fn restart_after_interruption_skips_indexed_commits() {
     let done = [0x01u8; 20];
     let pending = [0x02u8; 20];
     {
-        let mut cache = Cache::open(&path).unwrap();
+        let cache = Cache::open(&path).unwrap();
         let aid = cache.register_analyzer(&analyzer()).unwrap();
         let tx = cache.begin_batch().unwrap();
-        tx.put_parsed_blob(&[0xaau8; 20], aid, b"ok", None).unwrap();
+        tx.write_facts(&[0xaau8; 20], aid, &Facts::default(), None)
+            .unwrap();
         tx.mark_commit_indexed(&done).unwrap();
         tx.commit().unwrap();
         // Pretend the process dies before processing `pending`.

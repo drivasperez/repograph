@@ -345,7 +345,7 @@ fn revisions_on_branch_entry_point_honours_walk_mode() {
         &model,
         r#"
         query {
-            RevisionsOnBranch(name: "main", firstParentOnly: true) {
+            RevisionsOnBranch(name: "main", walkMode: "FIRST_PARENT") {
                 sha: sha @output
                 shortMessage @output
             }

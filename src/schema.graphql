@@ -21,8 +21,13 @@ type RootSchemaQuery {
     Head: Revision!
     Revision(sha: String!): Revision
     Branch(name: String!): Revision
-    RevisionsOnBranch(name: String!, firstParentOnly: Boolean): [Revision!]!
-    RevisionsInRange(from: String, to: String!, firstParentOnly: Boolean): [Revision!]!
+
+    # `walkMode` accepts the string values "FULL_DAG" (default) or "FIRST_PARENT".
+    # Other values resolve to FULL_DAG. A String rather than a true GraphQL enum because
+    # Trustfall 0.8 does not model enum scalars; the Rust-side representation is still an
+    # enum (see `git::WalkMode`), preserving the project-wide enum-over-bool rule.
+    RevisionsOnBranch(name: String!, walkMode: String): [Revision!]!
+    RevisionsInRange(from: String, to: String!, walkMode: String): [Revision!]!
     Root: Directory!
     Files: [File!]!
 }

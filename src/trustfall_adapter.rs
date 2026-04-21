@@ -232,7 +232,7 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                     Some(FieldValue::String(s)) => s.to_string(),
                     _ => return Box::new(std::iter::empty()),
                 };
-                let mode = walk_mode_from(parameters, "firstParentOnly");
+                let mode = walk_mode_from(parameters);
                 let Ok(shas) = self.model.revisions_on_branch(&name, mode) else {
                     return Box::new(std::iter::empty());
                 };
@@ -253,7 +253,7 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                     Some(FieldValue::String(s)) => Some(s.to_string()),
                     _ => None,
                 };
-                let mode = walk_mode_from(parameters, "firstParentOnly");
+                let mode = walk_mode_from(parameters);
                 let Ok(shas) = self
                     .model
                     .revisions_in_range(from.as_deref(), &to, mode)
@@ -954,9 +954,17 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
     }
 }
 
-fn walk_mode_from(parameters: &EdgeParameters, key: &str) -> WalkMode {
-    match parameters.get(key) {
-        Some(FieldValue::Boolean(true)) => WalkMode::FirstParent,
+// r[impl git.revision.walks.api]
+fn walk_mode_from(parameters: &EdgeParameters) -> WalkMode {
+    match parameters.get("walkMode") {
+        Some(FieldValue::Enum(s)) => match s.as_ref() {
+            "FIRST_PARENT" => WalkMode::FirstParent,
+            _ => WalkMode::FullDag,
+        },
+        Some(FieldValue::String(s)) => match s.as_ref() {
+            "FIRST_PARENT" => WalkMode::FirstParent,
+            _ => WalkMode::FullDag,
+        },
         _ => WalkMode::FullDag,
     }
 }
@@ -1453,3 +1461,52 @@ fn export_property(d: &Export, p: &str) -> FieldValue {
     }
 }
 
+#[cfg(test)]
+mod schema_invariant_tests {
+    use super::*;
+
+    /// Compile-time projection: every non-`Revision` variant of [`Vertex`] exposes a
+    /// `rev: Arc<RevisionMeta>` field. Adding a new variant without a `rev` field (or
+    /// with a different type) will make this match non-exhaustive and fail to compile,
+    /// catching the invariant regression before it reaches a reviewer.
+    // r[verify schema.revision-scoped]
+    fn vertex_revision_arc(v: &Vertex) -> Option<&Arc<RevisionMeta>> {
+        match v {
+            Vertex::Revision(_) => None,
+            Vertex::Directory { rev, .. } => Some(rev),
+            Vertex::File { rev, .. } => Some(rev),
+            Vertex::FunctionDecl { rev, .. } => Some(rev),
+            Vertex::ArrowFunctionDecl { rev, .. } => Some(rev),
+            Vertex::ClassDecl { rev, .. } => Some(rev),
+            Vertex::Method { rev, .. } => Some(rev),
+            Vertex::InterfaceDecl { rev, .. } => Some(rev),
+            Vertex::TypeAliasDecl { rev, .. } => Some(rev),
+            Vertex::EnumDecl { rev, .. } => Some(rev),
+            Vertex::Import { rev, .. } => Some(rev),
+            Vertex::Export { rev, .. } => Some(rev),
+            Vertex::FileChange { rev, .. } => Some(rev),
+        }
+    }
+
+    // r[verify schema.revision-scoped]
+    #[test]
+    fn every_non_revision_vertex_variant_carries_a_rev_field() {
+        let meta = Arc::new(RevisionMeta {
+            sha: "00".into(),
+            author_name: "a".into(),
+            author_email: "a@x".into(),
+            authored_ts: 0,
+            committer_ts: 0,
+            message: String::new(),
+        });
+        // The Revision variant deliberately has no rev field.
+        assert!(vertex_revision_arc(&Vertex::Revision(meta.clone())).is_none());
+        // Sanity-check one of the other variants to prove the helper wires a real Arc.
+        let v = Vertex::Directory {
+            rev: meta.clone(),
+            path: String::new(),
+        };
+        let out = vertex_revision_arc(&v).expect("Directory carries a rev");
+        assert_eq!(out.sha, "00");
+    }
+}

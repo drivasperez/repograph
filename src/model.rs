@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use gix::ObjectId;
 
 use crate::analysis::{Facts, LanguageAnalyzer, OxcAnalyzer, ParseOutcome};
-use crate::cache::{AnalyzerIdentity, Cache, FACTS_FORMAT_VERSION, decode_facts, encode_facts};
+use crate::cache::{
+    AnalyzerIdentity, Cache, CacheReader, CacheWriter, CachedFacts, FACTS_FORMAT_VERSION,
+};
 use crate::git::{FileChange, GitError, Repository, Revision, TreeEntry, WalkMode};
 
 /// Errors emitted by the model layer.
@@ -90,7 +92,11 @@ impl FileRow {
 #[derive(Debug)]
 pub struct RepographModel {
     pub(crate) repo: Arc<Repository>,
-    cache: Mutex<Cache>,
+    /// Concrete handle on the cache. Interior mutability lives inside `Cache`.
+    cache: Arc<Cache>,
+    /// Reader-only view on the same cache, trait-dispatched for forward compatibility
+    /// with alternate backends (see the Phase A DuckDB swap).
+    cache_reader: Arc<dyn CacheReader + Send + Sync>,
     analyzer: OxcAnalyzer,
     analyzer_id: i64,
     snapshots: Mutex<BTreeMap<String, Arc<RevisionSnapshot>>>,
@@ -122,15 +128,24 @@ impl RepographModel {
             parser_version: desc.parser_version.into(),
             facts_format_version: FACTS_FORMAT_VERSION,
         })?;
+        let cache = Arc::new(cache);
+        let cache_reader: Arc<dyn CacheReader + Send + Sync> = cache.clone();
         Ok(Self {
             repo: Arc::new(repo),
-            cache: Mutex::new(cache),
+            cache,
+            cache_reader,
             analyzer,
             analyzer_id,
             snapshots: Mutex::new(BTreeMap::new()),
             facts_memo: Mutex::new(BTreeMap::new()),
             blob_memo: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Trait-dispatched read access to the cache. Downstream layers prefer this over the
+    /// concrete [`Cache`] so they stay decoupled from the current SQLite backend.
+    pub fn cache_reader(&self) -> &Arc<dyn CacheReader + Send + Sync> {
+        &self.cache_reader
     }
 
     pub fn repo(&self) -> &Repository {
@@ -284,12 +299,12 @@ impl RepographModel {
                 total,
             });
 
+            if self
+                .cache_reader
+                .is_commit_indexed(&hex_to_bytes(sha))?
             {
-                let cache = self.cache.lock().unwrap();
-                if cache.is_commit_indexed(&hex_to_bytes(sha))? {
-                    progress(IndexEvent::CommitSkipped { sha: sha.clone() });
-                    continue;
-                }
+                progress(IndexEvent::CommitSkipped { sha: sha.clone() });
+                continue;
             }
 
             let snap = self.snapshot(sha)?;
@@ -301,10 +316,9 @@ impl RepographModel {
                     continue;
                 }
                 // Populate the cache; we track a "parsed or cache-hit" counter.
-                let existing = {
-                    let cache = self.cache.lock().unwrap();
-                    cache.get_parsed_blob(row.blob_sha.as_slice(), self.analyzer_id)?
-                };
+                let existing = self
+                    .cache_reader
+                    .read_facts(row.blob_sha.as_slice(), self.analyzer_id)?;
                 if existing.is_some() {
                     stats.blobs_cached += 1;
                     continue;
@@ -315,12 +329,9 @@ impl RepographModel {
                     sha: row.blob_sha.to_hex().to_string(),
                 });
             }
-            {
-                let mut cache = self.cache.lock().unwrap();
-                let tx = cache.begin_batch()?;
-                tx.mark_commit_indexed(&hex_to_bytes(sha))?;
-                tx.commit()?;
-            }
+            let tx = self.cache.begin_batch()?;
+            tx.mark_commit_indexed(&hex_to_bytes(sha))?;
+            tx.commit()?;
             stats.commits_indexed += 1;
             tracing::info!(%sha, "commit indexed");
             progress(IndexEvent::CommitFinished { sha: sha.clone() });
@@ -435,34 +446,48 @@ impl RepographModel {
             self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
             return Ok(arc);
         }
+
+        // Cache hit: short-circuit without parsing.
+        if let Some(cached) = self
+            .cache_reader
+            .read_facts(blob.as_slice(), self.analyzer_id)?
+        {
+            let facts = match cached {
+                CachedFacts::Parsed(f) => Some(f),
+                CachedFacts::Failed { .. } => None,
+            };
+            let arc = Arc::new(facts);
+            self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
+            return Ok(arc);
+        }
+
+        // Cache miss: parse, persist, memoize.
         let bytes = self.blob_bytes(blob)?;
-
-        let analyzer = &self.analyzer;
-        let analyzer_id = self.analyzer_id;
-        let file_path_owned = path.to_string();
-        let bytes_for_cb = bytes.clone();
-
-        let parsed = {
-            let cache = self.cache.lock().unwrap();
-            cache.get_or_compute(blob.as_slice(), analyzer_id, || {
-                let outcome = analyzer.analyze(&file_path_owned, &bytes_for_cb);
-                match outcome {
-                    ParseOutcome::Ok(facts) => {
-                        let encoded = encode_facts(&facts)?;
-                        Ok((encoded, None))
-                    }
-                    ParseOutcome::Failed { diagnostics } => Ok((Vec::new(), Some(diagnostics))),
-                    ParseOutcome::NotUtf8 => {
-                        Ok((Vec::new(), Some("source is not valid utf-8".to_string())))
-                    }
-                }
-            })?
-        };
-
-        let facts = if parsed.parse_error.is_some() || parsed.facts.is_empty() {
-            None
-        } else {
-            Some(decode_facts::<Facts>(&parsed.facts)?)
+        let outcome = self.analyzer.analyze(path, &bytes);
+        let facts = match outcome {
+            ParseOutcome::Ok(facts) => {
+                self.cache
+                    .write_facts(blob.as_slice(), self.analyzer_id, &facts, None)?;
+                Some(facts)
+            }
+            ParseOutcome::Failed { diagnostics } => {
+                self.cache.write_facts(
+                    blob.as_slice(),
+                    self.analyzer_id,
+                    &Facts::default(),
+                    Some(&diagnostics),
+                )?;
+                None
+            }
+            ParseOutcome::NotUtf8 => {
+                self.cache.write_facts(
+                    blob.as_slice(),
+                    self.analyzer_id,
+                    &Facts::default(),
+                    Some("source is not valid utf-8"),
+                )?;
+                None
+            }
         };
         let arc = Arc::new(facts);
         self.facts_memo.lock().unwrap().insert(*blob, arc.clone());
