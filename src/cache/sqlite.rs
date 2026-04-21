@@ -11,8 +11,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::analysis::{
-    ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
-    InterfaceDecl, Loc, Method, MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
+    ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
+    Facts, FunctionDecl, Import, InterfaceDecl, Loc, Method, MethodKind, NamedImport,
+    ReExportSpecifier, TypeAliasDecl,
 };
 
 use super::{
@@ -613,6 +614,22 @@ pub(super) fn write_facts_row(
             _ => {}
         }
     }
+    for (i, call) in facts.call_sites.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO call_sites (blob_sha, analyzer_id, ordinal, caller_ordinal, receiver_syntax, method_name, line, col, call_kind_hint) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                call.caller_ordinal,
+                call.receiver_syntax,
+                call.method_name,
+                call.line as i64,
+                call.column as i64,
+                call_kind_hint_to_text(call.call_kind_hint),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -657,7 +674,49 @@ pub(super) fn read_facts_row(
     facts.enum_decls = read_enum_decls(conn, blob_sha, analyzer_id)?;
     facts.imports = read_imports(conn, blob_sha, analyzer_id)?;
     facts.exports = read_exports(conn, blob_sha, analyzer_id)?;
+    facts.call_sites = read_call_sites(conn, blob_sha, analyzer_id)?;
     Ok(Some(CachedFacts::Parsed(facts)))
+}
+
+fn read_call_sites(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<CallSiteRecord>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT caller_ordinal, receiver_syntax, method_name, line, col, call_kind_hint FROM call_sites WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<CallSiteRecord> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(CallSiteRecord {
+                caller_ordinal: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                receiver_syntax: r.get::<_, Option<String>>(1)?,
+                method_name: r.get::<_, String>(2)?,
+                line: r.get::<_, i64>(3)? as u32,
+                column: r.get::<_, i64>(4)? as u32,
+                call_kind_hint: call_kind_hint_from_text(r.get::<_, String>(5)?.as_str()),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn call_kind_hint_to_text(hint: CallKindHint) -> &'static str {
+    match hint {
+        CallKindHint::Simple => "simple",
+        CallKindHint::Property => "property",
+        CallKindHint::New => "new",
+        CallKindHint::Super => "super",
+    }
+}
+
+fn call_kind_hint_from_text(s: &str) -> CallKindHint {
+    match s {
+        "property" => CallKindHint::Property,
+        "new" => CallKindHint::New,
+        "super" => CallKindHint::Super,
+        _ => CallKindHint::Simple,
+    }
 }
 
 fn loc_from_row(start_byte: i64, end_byte: i64, start_line: i64, end_line: i64) -> Loc {

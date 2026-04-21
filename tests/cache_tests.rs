@@ -1,8 +1,9 @@
 //! Cache layer verification tests.
 
 use repograph::analysis::{
-    ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
-    InterfaceDecl, Loc, Method, MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
+    ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
+    Facts, FunctionDecl, Import, InterfaceDecl, Loc, Method, MethodKind, NamedImport,
+    ReExportSpecifier, TypeAliasDecl,
 };
 use repograph::cache::{
     AnalyzerIdentity, Cache, CacheError, CacheReader, CacheWriter, CachedFacts,
@@ -410,6 +411,24 @@ fn round_trip_all_fact_kinds() {
         ],
         total_lines: 42,
         blank_lines: 3,
+        call_sites: vec![
+            CallSiteRecord {
+                caller_ordinal: "<module>".into(),
+                receiver_syntax: None,
+                method_name: "foo".into(),
+                line: 10,
+                column: 3,
+                call_kind_hint: CallKindHint::Simple,
+            },
+            CallSiteRecord {
+                caller_ordinal: "Baz.run".into(),
+                receiver_syntax: Some("this".into()),
+                method_name: "helper".into(),
+                line: 20,
+                column: 7,
+                call_kind_hint: CallKindHint::Property,
+            },
+        ],
     };
     let blob = [0x7bu8; 20];
     let tx = cache.begin_batch().unwrap();

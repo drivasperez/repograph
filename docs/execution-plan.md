@@ -242,6 +242,14 @@ Can run in parallel with Pass 4 (Phase C) since they touch different files.
 
 ### Pass 4 — Phase C: call graph
 
+**Status (as of the most recent execution pass):** `Facts.call_sites` + the
+`CallSiteRecord` type are in the analysis layer. The `call_sites` cache table (reserved
+in Pass 2) is wired through fan-out / fan-in so records round-trip. Spec §5 records
+the `analysis.facts.call-sites` requirement. **Extraction** (populating
+`Facts.call_sites` from the oxc AST) and the **resolver port** from callslice are both
+deferred to a Pass 4 follow-up — they're the bulk of Phase C and require the
+callslice oxc API-skew reconciliation that this session couldn't reach.
+
 1. Extend the oxc visitor in `src/analysis.rs` with
    `Facts.call_sites: Vec<CallSiteRecord>`. Port
    `/Users/drpz/dev/callslice/src/parser/call_sites.rs` (~366 LOC).

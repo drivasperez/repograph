@@ -46,6 +46,42 @@ pub struct Facts {
     pub exports: Vec<Export>,
     pub total_lines: u32,
     pub blank_lines: u32,
+    /// Raw call sites discovered by the analyzer. These are pre-resolution records —
+    /// resolving a receiver syntax like `foo.bar` to a concrete target function is
+    /// `repograph::resolver`'s job (Phase C), not the analyzer's.
+    // r[impl analysis.facts.call-sites]
+    pub call_sites: Vec<CallSiteRecord>,
+}
+
+/// One call expression as seen in source. The analyzer records the raw receiver and
+/// callee text plus a hint about the call shape; the resolver classifies these into
+/// `Resolved | External | Unresolved` on demand.
+// r[impl analysis.facts.call-sites]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSiteRecord {
+    /// Qualified name of the enclosing function/method, or `<module>` for module-level
+    /// calls. Stored as text so resolver ambiguities don't bleed into analysis.
+    pub caller_ordinal: String,
+    /// Surface text of any receiver expression (e.g. `foo.bar`, `this`). `None` for
+    /// bare function calls like `foo()`.
+    pub receiver_syntax: Option<String>,
+    /// The name being called — the function name for bare calls, the method/property
+    /// name for member-access calls.
+    pub method_name: String,
+    /// 1-indexed source line.
+    pub line: u32,
+    /// 1-indexed source column.
+    pub column: u32,
+    /// Coarse shape hint — `simple`, `property`, `new`, `super`.
+    pub call_kind_hint: CallKindHint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallKindHint {
+    Simple,
+    Property,
+    New,
+    Super,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

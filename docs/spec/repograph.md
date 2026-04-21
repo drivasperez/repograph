@@ -244,6 +244,9 @@ The analyzer MUST extract export declarations (`export`, `export default`, `expo
 r[analysis.facts.line-counts]
 The analyzer MUST record total lines, blank lines, and (for each declaration) start_line / end_line in 1-indexed line numbers.
 
+r[analysis.facts.call-sites]
+The analyzer MUST extract call-site records from each source blob with fields: `caller_ordinal` (TEXT — the qualified name of the enclosing function/method, or `<module>` for module-level calls), `receiver_syntax` (TEXT NULL — the surface text of any receiver expression, e.g. `foo.bar` or `this`), `method_name` (TEXT — the name being called), `line` (INTEGER), `column` (INTEGER), `call_kind_hint` (TEXT: `simple` | `property` | `new` | `super`). Resolution happens later and does NOT persist; the raw call sites are the stored fact. **v0.1 status:** the `Facts.call_sites` field + persistence pathway are wired (round-tripped via the `call_sites` table); the oxc-based extractor that populates it is the remaining Phase C deliverable.
+
 ### 5.3 Failure Modes
 
 r[analysis.failure.parse-errors-captured]
