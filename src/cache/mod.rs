@@ -26,7 +26,7 @@ mod sqlite;
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
 // r[impl cache.schema.version-table]
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Binary-format version of a `Facts` entry. Bumping this forces cached rows to be
 /// re-parsed because the analyzer row's `facts_format_version` will no longer match.
@@ -42,10 +42,6 @@ pub enum CacheError {
     Io(#[from] std::io::Error),
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
-    #[error("bincode encode error: {0}")]
-    Encode(#[from] bincode::error::EncodeError),
-    #[error("bincode decode error: {0}")]
-    Decode(#[from] bincode::error::DecodeError),
 }
 
 /// Identity of an analyzer as persisted in the cache. Changing any field forces a fresh

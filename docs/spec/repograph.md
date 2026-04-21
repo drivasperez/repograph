@@ -97,7 +97,14 @@ When a change is classified as `renamed` or `copied`, the `FileChange` record MU
 r[git.diff.binary-flag]
 `FileChange` records MUST flag binary files. Line-count fields for binary files MUST be `None`, not zero.
 
-## 4. Parse Cache (SQLite)
+## 4. Parse Cache
+
+> **Backend note:** the Phase A amendment mandates DuckDB as the analytical backend. The
+> v1 implementation currently ships with SQLite + normalized fact tables (this is the
+> "normalization half" of Phase A, landed as Pass 2 of `docs/execution-plan.md`). The
+> DuckDB swap is the remaining Phase A deliverable; see the execution plan for status.
+> Requirements below use the generic "persistent index MUST" phrasing so they hold under
+> either backend.
 
 ### 4.1 Storage Choice
 
@@ -131,14 +138,52 @@ Opening a database whose version is older than the current library version MUST 
 
 ### 4.3 Content-Addressed Parse Cache
 
-r[cache.parsed-blobs.table]
-The `parsed_blobs` table MUST use `(blob_sha, analyzer_id)` as its primary key, where `analyzer_id` references the `analyzers` table. This makes parse results content-addressed and versioned.
+r[cache.blob-analyses.table]
+The `blob_analyses` table MUST record, for each parsed blob, its primary key `(blob_sha, analyzer_id)`, its `parse_status` (`ok` | `failed` | `not_utf8`), language, total line count, blank line count, and the timestamp the analysis was produced. This is the metadata record; the detailed facts live in the normalized per-fact-kind tables below.
+
+r[cache.blob-analyses.idempotent]
+Writing an analysis for an already-present `(blob_sha, analyzer_id)` MUST be idempotent (insert-or-ignore semantics across the header and every child row). Re-parsing a blob that already has a cached analysis is not required.
+
+### 4.3a Normalized Fact Tables
+
+r[cache.facts.normalized]
+Parse facts MUST be stored in per-kind normalized tables, not as opaque serialized blobs. Column-oriented storage over these tables is what makes analytical queries (aggregations, percentiles, time-series rollups) fast enough to be useful.
+
+r[cache.facts.function-decls-table]
+The `function_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)` where `ordinal` is the 0-based index of the declaration within the blob. Columns: `name` (TEXT NULL), `is_exported` (BOOLEAN), `is_async` (BOOLEAN), `loc_start_byte`, `loc_end_byte`, `start_line`, `end_line`.
+
+r[cache.facts.arrow-functions-table]
+The `arrow_function_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `binding_name` (TEXT NULL), `is_exported`, `is_async`, plus Loc columns.
+
+r[cache.facts.class-decls-table]
+The `class_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `name` (TEXT NULL), `is_exported`, `ctor_count`, plus Loc columns.
+
+r[cache.facts.methods-table]
+The `methods` table MUST be keyed by `(blob_sha, analyzer_id, class_ordinal, method_ordinal)`. Columns: `name` (TEXT), `is_static`, `kind` (INTEGER enum: Method|Constructor|Get|Set), plus Loc columns.
+
+r[cache.facts.interfaces-table]
+The `interface_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `name`, `is_exported`, plus Loc columns.
+
+r[cache.facts.type-aliases-table]
+The `type_alias_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `name`, `is_exported`, plus Loc columns.
+
+r[cache.facts.enums-table]
+The `enum_decls` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `name`, `is_exported`, plus Loc columns.
+
+r[cache.facts.imports-table]
+The `imports` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `specifier`, `is_type_only`, `has_default`, `has_namespace`, plus Loc columns. Named imports live in a separate child table.
+
+r[cache.facts.named-imports-table]
+The `named_imports` table MUST be keyed by `(blob_sha, analyzer_id, import_ordinal, ordinal)` and reference a parent row in `imports`. Columns: `local_name`, `imported_name`, `is_type_only`.
+
+r[cache.facts.exports-table]
+The `exports` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `kind_code`, `primary_name` (NULL for named), `source_specifier`, `alias`, plus Loc columns. Named / re-export child lists live in `export_names` / `export_re_export_specifiers`.
+
+r[cache.facts.call-sites-table]
+The `call_sites` table MUST be keyed by `(blob_sha, analyzer_id, ordinal)`. Columns: `caller_ordinal` (TEXT), `receiver_syntax` (TEXT NULL), `method_name` (TEXT), `line` (INTEGER), `col` (INTEGER), `call_kind_hint` (TEXT). Population is Phase C work.
 
 r[cache.parsed-blobs.facts-format]
-The `facts` column MUST store a binary serialization (not JSON). The on-disk format MUST be versioned via the `analyzer_id` → `(language, facts_format_version)` mapping so format changes can coexist with older cached data.
-
-r[cache.parsed-blobs.idempotent]
-Writing a parse result for an already-cached `(blob_sha, analyzer_id)` MUST be idempotent (insert-or-ignore). Re-parsing a blob that already has a cached result is not required.
+The analyzer identity row MUST include a `facts_format_version` integer so that if the fact-table schema changes, an older analyzer entry's rows can be distinguished from a newer one's. Changing the fact schema bumps the migration version; old rows are not migrated in place.
 
 ### 4.4 Lazy Fill
 

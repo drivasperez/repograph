@@ -9,7 +9,6 @@ license = "MIT OR Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
-bincode = { version = "2", features = ["serde"] }
 gix = { version = "0.81.0", features = ["blob-diff", "revision", "attributes"] }
 oxc_allocator = "0.127.0"
 oxc_ast = "0.127.0"

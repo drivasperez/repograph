@@ -10,25 +10,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::analysis::Facts;
+use crate::analysis::{
+    ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
+    InterfaceDecl, Loc, Method, MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
+};
 
 use super::{AnalyzerIdentity, CURRENT_SCHEMA_VERSION, CacheError, CachedFacts};
-
-/// Encode `Facts` to bytes using the repograph-standard binary format (bincode).
-///
-/// Deliberately not `pub` — the trait surface talks in `Facts`, so the byte layout is an
-/// implementation detail that may change with the backend.
-pub(super) fn encode_facts(value: &Facts) -> Result<Vec<u8>, CacheError> {
-    let config = bincode::config::standard();
-    Ok(bincode::serde::encode_to_vec(value, config)?)
-}
-
-/// Decode a `Facts` from bytes produced by [`encode_facts`].
-pub(super) fn decode_facts(bytes: &[u8]) -> Result<Facts, CacheError> {
-    let config = bincode::config::standard();
-    let (value, _len) = bincode::serde::decode_from_slice(bytes, config)?;
-    Ok(value)
-}
 
 // r[impl cache.sqlite.pragmas]
 pub(super) fn apply_pragmas(conn: &Connection, is_memory: bool) -> Result<(), CacheError> {
@@ -78,6 +65,7 @@ pub(super) fn apply_migrations(conn: &Connection) -> Result<(), CacheError> {
         match step {
             0 => migration_0001_initial(&tx)?,
             1 => migration_0002_lazy_cache(&tx)?,
+            2 => migration_0003_normalized_facts(&tx)?,
             other => unreachable!("no migration to reach version {other}"),
         }
         tx.execute("UPDATE _schema_version SET version = ?1", [step + 1])?;
@@ -183,7 +171,218 @@ fn migration_0002_lazy_cache(tx: &Transaction<'_>) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Row-level write helper shared by loose writes and batched writes.
+// r[impl cache.facts.normalized]
+// r[impl cache.blob-analyses.table]
+// r[impl cache.facts.function-decls-table]
+// r[impl cache.facts.arrow-functions-table]
+// r[impl cache.facts.class-decls-table]
+// r[impl cache.facts.methods-table]
+// r[impl cache.facts.interfaces-table]
+// r[impl cache.facts.type-aliases-table]
+// r[impl cache.facts.enums-table]
+// r[impl cache.facts.imports-table]
+// r[impl cache.facts.named-imports-table]
+// r[impl cache.facts.exports-table]
+// r[impl cache.facts.call-sites-table]
+fn migration_0003_normalized_facts(tx: &Transaction<'_>) -> Result<(), CacheError> {
+    tx.execute_batch(
+        r#"
+        -- Header row per analyzed blob.
+        CREATE TABLE blob_analyses (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL REFERENCES analyzers(id),
+            parse_status TEXT NOT NULL,
+            language TEXT,
+            total_lines INTEGER NOT NULL,
+            blank_lines INTEGER NOT NULL,
+            parse_error TEXT,
+            analyzed_at INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id)
+        );
+
+        CREATE TABLE function_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT,
+            is_exported INTEGER NOT NULL,
+            is_async INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE arrow_function_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            binding_name TEXT,
+            is_exported INTEGER NOT NULL,
+            is_async INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE class_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT,
+            is_exported INTEGER NOT NULL,
+            ctor_count INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE methods (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            class_ordinal INTEGER NOT NULL,
+            method_ordinal INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            is_static INTEGER NOT NULL,
+            kind INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, class_ordinal, method_ordinal)
+        );
+
+        CREATE TABLE interface_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            is_exported INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE type_alias_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            is_exported INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE enum_decls (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            is_exported INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE imports (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            specifier TEXT NOT NULL,
+            is_type_only INTEGER NOT NULL,
+            has_default INTEGER NOT NULL,
+            has_namespace INTEGER NOT NULL,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        CREATE TABLE named_imports (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            import_ordinal INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            local_name TEXT NOT NULL,
+            imported_name TEXT NOT NULL,
+            is_type_only INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, import_ordinal, ordinal)
+        );
+
+        CREATE TABLE exports (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            kind_code INTEGER NOT NULL,
+            primary_name TEXT,
+            source_specifier TEXT,
+            alias TEXT,
+            loc_start_byte INTEGER NOT NULL,
+            loc_end_byte INTEGER NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        -- Child rows for ExportKind::Named.names and ReExportNamed.specifiers.
+        CREATE TABLE export_names (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            export_ordinal INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, export_ordinal, ordinal)
+        );
+
+        CREATE TABLE export_re_export_specifiers (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            export_ordinal INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            local TEXT NOT NULL,
+            exported TEXT NOT NULL,
+            is_type_only INTEGER NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, export_ordinal, ordinal)
+        );
+
+        -- Call-site table reserved now; population is Phase C work.
+        CREATE TABLE call_sites (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            caller_ordinal TEXT,
+            receiver_syntax TEXT,
+            method_name TEXT NOT NULL,
+            line INTEGER NOT NULL,
+            col INTEGER NOT NULL,
+            call_kind_hint TEXT NOT NULL,
+            PRIMARY KEY (blob_sha, analyzer_id, ordinal)
+        );
+
+        -- Drop the blob-encoded parsed_blobs table now that facts live in typed tables.
+        DROP TABLE parsed_blobs;
+        "#,
+    )?;
+    Ok(())
+}
+
+/// Write `facts` (or just the parse-error stamp) fanned out across every normalized fact
+/// table. Caller must hold a transaction around this call so the rows land atomically.
+// r[impl cache.facts.normalized]
+// r[impl cache.lazy.idempotent]
 pub(super) fn write_facts_row(
     conn: &Connection,
     blob_sha: &[u8],
@@ -191,42 +390,571 @@ pub(super) fn write_facts_row(
     facts: &Facts,
     parse_error: Option<&str>,
 ) -> Result<(), CacheError> {
-    let bytes = if parse_error.is_some() {
-        Vec::new()
-    } else {
-        encode_facts(facts)?
-    };
+    let parse_status = if parse_error.is_some() { "failed" } else { "ok" };
+    let already: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM blob_analyses WHERE blob_sha = ?1 AND analyzer_id = ?2",
+            params![blob_sha, analyzer_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if already.is_some() {
+        return Ok(());
+    }
     conn.execute(
-        "INSERT OR IGNORE INTO parsed_blobs (blob_sha, analyzer_id, facts, parse_error) VALUES (?1, ?2, ?3, ?4)",
-        params![blob_sha, analyzer_id, bytes, parse_error],
+        "INSERT INTO blob_analyses (blob_sha, analyzer_id, parse_status, language, total_lines, blank_lines, parse_error, analyzed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%s','now'))",
+        params![
+            blob_sha,
+            analyzer_id,
+            parse_status,
+            Option::<&str>::None,
+            facts.total_lines as i64,
+            facts.blank_lines as i64,
+            parse_error,
+        ],
     )?;
+    if parse_error.is_some() {
+        return Ok(());
+    }
+    for (i, decl) in facts.function_decls.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO function_decls (blob_sha, analyzer_id, ordinal, name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                decl.name,
+                decl.is_exported as i64,
+                decl.is_async as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+    }
+    for (i, decl) in facts.arrow_functions.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO arrow_function_decls (blob_sha, analyzer_id, ordinal, binding_name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                decl.binding_name,
+                decl.is_exported as i64,
+                decl.is_async as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+    }
+    for (ci, cls) in facts.class_decls.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO class_decls (blob_sha, analyzer_id, ordinal, name, is_exported, ctor_count, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                blob_sha,
+                analyzer_id,
+                ci as i64,
+                cls.name,
+                cls.is_exported as i64,
+                cls.ctor_count as i64,
+                cls.loc.start_byte as i64,
+                cls.loc.end_byte as i64,
+                cls.loc.start_line as i64,
+                cls.loc.end_line as i64,
+            ],
+        )?;
+        for (mi, m) in cls.methods.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO methods (blob_sha, analyzer_id, class_ordinal, method_ordinal, name, is_static, kind, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    blob_sha,
+                    analyzer_id,
+                    ci as i64,
+                    mi as i64,
+                    m.name,
+                    m.is_static as i64,
+                    method_kind_to_code(m.kind) as i64,
+                    m.loc.start_byte as i64,
+                    m.loc.end_byte as i64,
+                    m.loc.start_line as i64,
+                    m.loc.end_line as i64,
+                ],
+            )?;
+        }
+    }
+    for (i, decl) in facts.interface_decls.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO interface_decls (blob_sha, analyzer_id, ordinal, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                decl.name,
+                decl.is_exported as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+    }
+    for (i, decl) in facts.type_alias_decls.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO type_alias_decls (blob_sha, analyzer_id, ordinal, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                decl.name,
+                decl.is_exported as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+    }
+    for (i, decl) in facts.enum_decls.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO enum_decls (blob_sha, analyzer_id, ordinal, name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob_sha,
+                analyzer_id,
+                i as i64,
+                decl.name,
+                decl.is_exported as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+    }
+    for (ii, decl) in facts.imports.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO imports (blob_sha, analyzer_id, ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                blob_sha,
+                analyzer_id,
+                ii as i64,
+                decl.specifier,
+                decl.is_type_only as i64,
+                decl.has_default as i64,
+                decl.has_namespace as i64,
+                decl.loc.start_byte as i64,
+                decl.loc.end_byte as i64,
+                decl.loc.start_line as i64,
+                decl.loc.end_line as i64,
+            ],
+        )?;
+        for (ni, ni_item) in decl.named_imports.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO named_imports (blob_sha, analyzer_id, import_ordinal, ordinal, local_name, imported_name, is_type_only) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    blob_sha,
+                    analyzer_id,
+                    ii as i64,
+                    ni as i64,
+                    ni_item.local,
+                    ni_item.imported,
+                    ni_item.is_type_only as i64,
+                ],
+            )?;
+        }
+    }
+    for (ei, ex) in facts.exports.iter().enumerate() {
+        let (kind_code, primary_name, source_specifier, alias) = export_kind_flatten(&ex.kind);
+        conn.execute(
+            "INSERT INTO exports (blob_sha, analyzer_id, ordinal, kind_code, primary_name, source_specifier, alias, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                blob_sha,
+                analyzer_id,
+                ei as i64,
+                kind_code,
+                primary_name,
+                source_specifier,
+                alias,
+                ex.loc.start_byte as i64,
+                ex.loc.end_byte as i64,
+                ex.loc.start_line as i64,
+                ex.loc.end_line as i64,
+            ],
+        )?;
+        match &ex.kind {
+            ExportKind::Named { names } => {
+                for (i, n) in names.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO export_names (blob_sha, analyzer_id, export_ordinal, ordinal, name) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![blob_sha, analyzer_id, ei as i64, i as i64, n],
+                    )?;
+                }
+            }
+            ExportKind::ReExportNamed { specifiers, .. } => {
+                for (i, s) in specifiers.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO export_re_export_specifiers (blob_sha, analyzer_id, export_ordinal, ordinal, local, exported, is_type_only) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            blob_sha,
+                            analyzer_id,
+                            ei as i64,
+                            i as i64,
+                            s.local,
+                            s.exported,
+                            s.is_type_only as i64,
+                        ],
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
+// r[impl cache.facts.normalized]
 pub(super) fn read_facts_row(
     conn: &Connection,
     blob_sha: &[u8],
     analyzer_id: i64,
 ) -> Result<Option<CachedFacts>, CacheError> {
-    let row = conn
+    let header = conn
         .query_row(
-            "SELECT facts, parse_error FROM parsed_blobs WHERE blob_sha = ?1 AND analyzer_id = ?2",
+            "SELECT parse_status, total_lines, blank_lines, parse_error FROM blob_analyses WHERE blob_sha = ?1 AND analyzer_id = ?2",
             params![blob_sha, analyzer_id],
             |r| {
-                let facts: Vec<u8> = r.get(0)?;
-                let parse_error: Option<String> = r.get(1)?;
-                Ok((facts, parse_error))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
             },
         )
         .optional()?;
-    let Some((bytes, parse_error)) = row else {
+    let Some((status, total_lines, blank_lines, error)) = header else {
         return Ok(None);
     };
-    if let Some(err) = parse_error {
-        return Ok(Some(CachedFacts::Failed { diagnostic: err }));
+    if status != "ok" {
+        return Ok(Some(CachedFacts::Failed {
+            diagnostic: error.unwrap_or_default(),
+        }));
     }
-    let facts = decode_facts(&bytes)?;
+    let mut facts = Facts {
+        total_lines: total_lines as u32,
+        blank_lines: blank_lines as u32,
+        ..Default::default()
+    };
+    facts.function_decls = read_function_decls(conn, blob_sha, analyzer_id)?;
+    facts.arrow_functions = read_arrow_functions(conn, blob_sha, analyzer_id)?;
+    facts.class_decls = read_class_decls(conn, blob_sha, analyzer_id)?;
+    facts.interface_decls = read_interface_decls(conn, blob_sha, analyzer_id)?;
+    facts.type_alias_decls = read_type_alias_decls(conn, blob_sha, analyzer_id)?;
+    facts.enum_decls = read_enum_decls(conn, blob_sha, analyzer_id)?;
+    facts.imports = read_imports(conn, blob_sha, analyzer_id)?;
+    facts.exports = read_exports(conn, blob_sha, analyzer_id)?;
     Ok(Some(CachedFacts::Parsed(facts)))
+}
+
+fn loc_from_row(start_byte: i64, end_byte: i64, start_line: i64, end_line: i64) -> Loc {
+    Loc {
+        start_byte: start_byte as u32,
+        end_byte: end_byte as u32,
+        start_line: start_line as u32,
+        end_line: end_line as u32,
+    }
+}
+
+fn read_function_decls(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<FunctionDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line FROM function_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<FunctionDecl> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(FunctionDecl {
+                name: r.get::<_, Option<String>>(0)?,
+                is_exported: r.get::<_, i64>(1)? != 0,
+                is_async: r.get::<_, i64>(2)? != 0,
+                loc: loc_from_row(r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn read_arrow_functions(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<ArrowFunctionDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT binding_name, is_exported, is_async, loc_start_byte, loc_end_byte, start_line, end_line FROM arrow_function_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<ArrowFunctionDecl> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(ArrowFunctionDecl {
+                binding_name: r.get::<_, Option<String>>(0)?,
+                is_exported: r.get::<_, i64>(1)? != 0,
+                is_async: r.get::<_, i64>(2)? != 0,
+                loc: loc_from_row(r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn read_class_decls(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<ClassDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT ordinal, name, is_exported, ctor_count, loc_start_byte, loc_end_byte, start_line, end_line FROM class_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let base: Vec<(i64, ClassDecl)> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                ClassDecl {
+                    name: r.get::<_, Option<String>>(1)?,
+                    is_exported: r.get::<_, i64>(2)? != 0,
+                    ctor_count: r.get::<_, i64>(3)? as u32,
+                    loc: loc_from_row(r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?),
+                    methods: Vec::new(),
+                },
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out: Vec<ClassDecl> = Vec::with_capacity(base.len());
+    for (class_ordinal, mut cls) in base {
+        let mut mstmt = conn.prepare(
+            "SELECT name, is_static, kind, loc_start_byte, loc_end_byte, start_line, end_line FROM methods WHERE blob_sha = ?1 AND analyzer_id = ?2 AND class_ordinal = ?3 ORDER BY method_ordinal",
+        )?;
+        let methods: Vec<Method> = mstmt
+            .query_map(params![blob_sha, analyzer_id, class_ordinal], |r| {
+                Ok(Method {
+                    name: r.get::<_, String>(0)?,
+                    is_static: r.get::<_, i64>(1)? != 0,
+                    kind: method_kind_from_code(r.get::<_, i64>(2)?),
+                    loc: loc_from_row(r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        cls.methods = methods;
+        out.push(cls);
+    }
+    Ok(out)
+}
+
+fn read_interface_decls(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<InterfaceDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM interface_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<InterfaceDecl> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(InterfaceDecl {
+                name: r.get::<_, String>(0)?,
+                is_exported: r.get::<_, i64>(1)? != 0,
+                loc: loc_from_row(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn read_type_alias_decls(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<TypeAliasDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM type_alias_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<TypeAliasDecl> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(TypeAliasDecl {
+                name: r.get::<_, String>(0)?,
+                is_exported: r.get::<_, i64>(1)? != 0,
+                loc: loc_from_row(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn read_enum_decls(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<EnumDecl>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, is_exported, loc_start_byte, loc_end_byte, start_line, end_line FROM enum_decls WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let rows: Vec<EnumDecl> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok(EnumDecl {
+                name: r.get::<_, String>(0)?,
+                is_exported: r.get::<_, i64>(1)? != 0,
+                loc: loc_from_row(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn read_imports(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<Import>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let base: Vec<(i64, Import)> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Import {
+                    specifier: r.get::<_, String>(1)?,
+                    is_type_only: r.get::<_, i64>(2)? != 0,
+                    named_imports: Vec::new(),
+                    has_default: r.get::<_, i64>(3)? != 0,
+                    has_namespace: r.get::<_, i64>(4)? != 0,
+                    loc: loc_from_row(r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
+                },
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out: Vec<Import> = Vec::with_capacity(base.len());
+    for (import_ordinal, mut imp) in base {
+        let mut nstmt = conn.prepare(
+            "SELECT local_name, imported_name, is_type_only FROM named_imports WHERE blob_sha = ?1 AND analyzer_id = ?2 AND import_ordinal = ?3 ORDER BY ordinal",
+        )?;
+        let names: Vec<NamedImport> = nstmt
+            .query_map(params![blob_sha, analyzer_id, import_ordinal], |r| {
+                Ok(NamedImport {
+                    local: r.get::<_, String>(0)?,
+                    imported: r.get::<_, String>(1)?,
+                    is_type_only: r.get::<_, i64>(2)? != 0,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        imp.named_imports = names;
+        out.push(imp);
+    }
+    Ok(out)
+}
+
+fn read_exports(
+    conn: &Connection,
+    blob_sha: &[u8],
+    analyzer_id: i64,
+) -> Result<Vec<Export>, CacheError> {
+    let mut stmt = conn.prepare(
+        "SELECT ordinal, kind_code, primary_name, source_specifier, alias, loc_start_byte, loc_end_byte, start_line, end_line FROM exports WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+    )?;
+    let base: Vec<(i64, i64, Option<String>, Option<String>, Option<String>, Loc)> = stmt
+        .query_map(params![blob_sha, analyzer_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                loc_from_row(r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out: Vec<Export> = Vec::with_capacity(base.len());
+    for (ordinal, kind_code, primary_name, source_specifier, alias, loc) in base {
+        let kind = match kind_code {
+            0 => {
+                // Named.
+                let mut nstmt = conn.prepare(
+                    "SELECT name FROM export_names WHERE blob_sha = ?1 AND analyzer_id = ?2 AND export_ordinal = ?3 ORDER BY ordinal",
+                )?;
+                let names: Vec<String> = nstmt
+                    .query_map(params![blob_sha, analyzer_id, ordinal], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<_, _>>()?;
+                ExportKind::Named { names }
+            }
+            1 => ExportKind::Default { name: primary_name },
+            2 => ExportKind::ReExportAll {
+                source: source_specifier.unwrap_or_default(),
+                alias,
+            },
+            3 => {
+                let mut sstmt = conn.prepare(
+                    "SELECT local, exported, is_type_only FROM export_re_export_specifiers WHERE blob_sha = ?1 AND analyzer_id = ?2 AND export_ordinal = ?3 ORDER BY ordinal",
+                )?;
+                let specifiers: Vec<ReExportSpecifier> = sstmt
+                    .query_map(params![blob_sha, analyzer_id, ordinal], |r| {
+                        Ok(ReExportSpecifier {
+                            local: r.get::<_, String>(0)?,
+                            exported: r.get::<_, String>(1)?,
+                            is_type_only: r.get::<_, i64>(2)? != 0,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?;
+                ExportKind::ReExportNamed {
+                    source: source_specifier.unwrap_or_default(),
+                    specifiers,
+                }
+            }
+            4 => ExportKind::TypeScriptAssignment,
+            5 => ExportKind::TypeScriptNamespace {
+                name: primary_name.unwrap_or_default(),
+            },
+            _ => ExportKind::Named { names: vec![] },
+        };
+        out.push(Export { kind, loc });
+    }
+    Ok(out)
+}
+
+fn method_kind_to_code(kind: MethodKind) -> i64 {
+    match kind {
+        MethodKind::Method => 0,
+        MethodKind::Constructor => 1,
+        MethodKind::Get => 2,
+        MethodKind::Set => 3,
+    }
+}
+
+fn method_kind_from_code(code: i64) -> MethodKind {
+    match code {
+        1 => MethodKind::Constructor,
+        2 => MethodKind::Get,
+        3 => MethodKind::Set,
+        _ => MethodKind::Method,
+    }
+}
+
+fn export_kind_flatten(
+    kind: &ExportKind,
+) -> (i64, Option<String>, Option<String>, Option<String>) {
+    match kind {
+        ExportKind::Named { .. } => (0, None, None, None),
+        ExportKind::Default { name } => (1, name.clone(), None, None),
+        ExportKind::ReExportAll { source, alias } => {
+            (2, None, Some(source.clone()), alias.clone())
+        }
+        ExportKind::ReExportNamed { source, .. } => (3, None, Some(source.clone()), None),
+        ExportKind::TypeScriptAssignment => (4, None, None, None),
+        ExportKind::TypeScriptNamespace { name } => (5, Some(name.clone()), None, None),
+    }
 }
 
 pub(super) fn register_analyzer_row(

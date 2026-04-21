@@ -1,6 +1,9 @@
 //! Cache layer verification tests.
 
-use repograph::analysis::Facts;
+use repograph::analysis::{
+    ArrowFunctionDecl, ClassDecl, EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import,
+    InterfaceDecl, Loc, Method, MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
+};
 use repograph::cache::{
     AnalyzerIdentity, Cache, CacheError, CacheReader, CacheWriter, CachedFacts,
     CachedTreeEntry, CommitHeader, FACTS_FORMAT_VERSION, MaterializationKind,
@@ -23,29 +26,42 @@ fn open_creates_schema_and_is_idempotent() {
     let path = td.path().join(".repograph/index.db");
     let cache = Cache::open(&path).unwrap();
 
-    assert_eq!(cache.schema_version().unwrap(), 2);
+    assert_eq!(cache.schema_version().unwrap(), 3);
     let tables = cache.list_tables().unwrap();
     assert_eq!(
         tables,
         vec![
             "_schema_version".to_string(),
             "analyzers".into(),
+            "arrow_function_decls".into(),
+            "blob_analyses".into(),
+            "call_sites".into(),
+            "class_decls".into(),
             "commit_materialization".into(),
             "commit_parents".into(),
             "commits".into(),
             "diff_records".into(),
-            "parsed_blobs".into(),
+            "enum_decls".into(),
+            "export_names".into(),
+            "export_re_export_specifiers".into(),
+            "exports".into(),
+            "function_decls".into(),
+            "imports".into(),
+            "interface_decls".into(),
+            "methods".into(),
+            "named_imports".into(),
             // sqlite_sequence is auto-created because analyzers uses AUTOINCREMENT.
             "sqlite_sequence".into(),
             "tree_listings".into(),
+            "type_alias_decls".into(),
         ]
     );
 
     drop(cache);
 
-    // Re-opening runs migrations again and must stay at version 2.
+    // Re-opening runs migrations again and must stay at version 3.
     let cache2 = Cache::open(&path).unwrap();
-    assert_eq!(cache2.schema_version().unwrap(), 2);
+    assert_eq!(cache2.schema_version().unwrap(), 3);
 }
 
 // r[verify cache.schema.migrations-on-open]
@@ -276,6 +292,135 @@ fn commit_headers_and_parents_round_trip() {
     assert_eq!(parents, vec![sha_a.clone()]);
     let empty = cache.commit_parents(&sha_a).unwrap();
     assert!(empty.is_empty());
+}
+
+// r[verify cache.facts.normalized]
+// r[verify cache.blob-analyses.table]
+#[test]
+fn round_trip_all_fact_kinds() {
+    let cache = Cache::open_in_memory().unwrap();
+    let aid = cache.register_analyzer(&analyzer()).unwrap();
+    let loc = Loc {
+        start_byte: 0,
+        end_byte: 100,
+        start_line: 1,
+        end_line: 5,
+    };
+    let facts = Facts {
+        function_decls: vec![FunctionDecl {
+            name: Some("foo".into()),
+            is_exported: true,
+            is_async: false,
+            loc,
+        }],
+        arrow_functions: vec![ArrowFunctionDecl {
+            binding_name: Some("bar".into()),
+            is_exported: false,
+            is_async: true,
+            loc,
+        }],
+        class_decls: vec![ClassDecl {
+            name: Some("Baz".into()),
+            is_exported: true,
+            loc,
+            ctor_count: 1,
+            methods: vec![
+                Method {
+                    name: "constructor".into(),
+                    is_static: false,
+                    kind: MethodKind::Constructor,
+                    loc,
+                },
+                Method {
+                    name: "run".into(),
+                    is_static: true,
+                    kind: MethodKind::Method,
+                    loc,
+                },
+            ],
+        }],
+        interface_decls: vec![InterfaceDecl {
+            name: "IFace".into(),
+            is_exported: true,
+            loc,
+        }],
+        type_alias_decls: vec![TypeAliasDecl {
+            name: "T".into(),
+            is_exported: false,
+            loc,
+        }],
+        enum_decls: vec![EnumDecl {
+            name: "E".into(),
+            is_exported: true,
+            loc,
+        }],
+        imports: vec![Import {
+            specifier: "react".into(),
+            is_type_only: false,
+            named_imports: vec![NamedImport {
+                imported: "useState".into(),
+                local: "useState".into(),
+                is_type_only: false,
+            }],
+            has_default: false,
+            has_namespace: false,
+            loc,
+        }],
+        exports: vec![
+            Export {
+                kind: ExportKind::Named {
+                    names: vec!["a".into(), "b".into()],
+                },
+                loc,
+            },
+            Export {
+                kind: ExportKind::Default {
+                    name: Some("defaultThing".into()),
+                },
+                loc,
+            },
+            Export {
+                kind: ExportKind::ReExportAll {
+                    source: "./other".into(),
+                    alias: Some("ns".into()),
+                },
+                loc,
+            },
+            Export {
+                kind: ExportKind::ReExportNamed {
+                    source: "./x".into(),
+                    specifiers: vec![ReExportSpecifier {
+                        local: "a".into(),
+                        exported: "b".into(),
+                        is_type_only: false,
+                    }],
+                },
+                loc,
+            },
+            Export {
+                kind: ExportKind::TypeScriptAssignment,
+                loc,
+            },
+            Export {
+                kind: ExportKind::TypeScriptNamespace {
+                    name: "NS".into(),
+                },
+                loc,
+            },
+        ],
+        total_lines: 42,
+        blank_lines: 3,
+    };
+    let blob = [0x7bu8; 20];
+    let tx = cache.begin_batch().unwrap();
+    tx.write_facts(&blob, aid, &facts, None).unwrap();
+    tx.commit().unwrap();
+
+    let got = cache.read_facts(&blob, aid).unwrap().unwrap();
+    match got {
+        CachedFacts::Parsed(f) => assert_eq!(f, facts),
+        other => panic!("expected Parsed, got {other:?}"),
+    }
 }
 
 // r[verify cache.lazy.tree-listings-table]
