@@ -36,27 +36,38 @@ fn db_path(root: &std::path::Path) -> PathBuf {
 }
 
 // r[verify cache.open.no-index-phase]
-// r[verify cache.open.eager-commit-dag]
+// r[verify cache.open.lazy-commit-dag]
 #[test]
-fn open_without_index_populates_commit_dag_and_queries() {
+fn open_without_index_hydrates_commit_lazily_on_first_query() {
     let mut f = FixtureRepo::new();
     f.write("README.md", "hi\n");
     let sha = f.commit("c1", "c1");
 
     let cache_path = db_path(f.path());
     let model = RepographModel::open(f.path(), &cache_path).unwrap();
-    // Fresh open — no warm() call yet. The commit DAG was populated eagerly.
+    // Fresh open: the commit DAG is NOT populated yet — open is O(1) regardless of
+    // history depth. The commit header is hydrated the first time something asks for
+    // it (here: via `snapshot`, which goes through `commit_meta`).
+    assert!(
+        model
+            .cache_reader()
+            .commit_header(&hex_to_bytes(&sha))
+            .unwrap()
+            .is_none(),
+        "open should not walk the commit DAG eagerly"
+    );
+
+    let snap = model.snapshot(&sha).unwrap();
+    assert_eq!(snap.files.len(), 1);
+    assert_eq!(snap.files[0].path, "README.md");
+
+    // After the first query touches this commit, it's cached.
     let header = model
         .cache_reader()
         .commit_header(&hex_to_bytes(&sha))
         .unwrap()
-        .expect("eager commit-DAG population left a row");
+        .expect("snapshot() should have lazily hydrated the commit header");
     assert_eq!(header.author_email, "fixture@example.com");
-
-    // Query without having called warm first.
-    let snap = model.snapshot(&sha).unwrap();
-    assert_eq!(snap.files.len(), 1);
-    assert_eq!(snap.files[0].path, "README.md");
 }
 
 // r[verify cache.lazy.tree-listings-table]

@@ -1,9 +1,9 @@
 //! Cache layer verification tests.
 
 use repograph::analysis::{
-    ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
-    Facts, FunctionDecl, Import, InterfaceDecl, Loc, Method, MethodKind, NamedImport,
-    ReExportSpecifier, TypeAliasDecl,
+    ArrowFunctionDecl, CallArgKind, CallArgRecord, CallKindHint, CallSiteRecord, ClassDecl,
+    EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import, InterfaceDecl, Loc, Method,
+    MethodKind, NamedImport, ReExportSpecifier, TypeAliasDecl,
 };
 use repograph::cache::{
     AnalyzerIdentity, Cache, CacheError, CacheReader, CacheWriter, CachedFacts,
@@ -27,7 +27,7 @@ fn open_creates_schema_and_is_idempotent() {
     let path = td.path().join(".repograph/index.db");
     let cache = Cache::open(&path).unwrap();
 
-    assert_eq!(cache.schema_version().unwrap(), 3);
+    assert_eq!(cache.schema_version().unwrap(), 4);
     let tables = cache.list_tables().unwrap();
     assert_eq!(
         tables,
@@ -36,6 +36,7 @@ fn open_creates_schema_and_is_idempotent() {
             "analyzers".into(),
             "arrow_function_decls".into(),
             "blob_analyses".into(),
+            "call_site_args".into(),
             "call_sites".into(),
             "class_decls".into(),
             "commit_materialization".into(),
@@ -58,9 +59,9 @@ fn open_creates_schema_and_is_idempotent() {
 
     drop(cache);
 
-    // Re-opening runs migrations again and must stay at version 3.
+    // Re-opening runs migrations again and must stay at version 4.
     let cache2 = Cache::open(&path).unwrap();
-    assert_eq!(cache2.schema_version().unwrap(), 3);
+    assert_eq!(cache2.schema_version().unwrap(), 4);
 }
 
 // r[verify cache.schema.migrations-on-open]
@@ -417,6 +418,7 @@ fn round_trip_all_fact_kinds() {
                 line: 10,
                 column: 3,
                 call_kind_hint: CallKindHint::Simple,
+                args: vec![],
             },
             CallSiteRecord {
                 caller_ordinal: "Baz.run".into(),
@@ -425,6 +427,23 @@ fn round_trip_all_fact_kinds() {
                 line: 20,
                 column: 7,
                 call_kind_hint: CallKindHint::Property,
+                args: vec![
+                    CallArgRecord {
+                        ordinal: 0,
+                        kind: CallArgKind::String,
+                        literal_value: Some("user:delete".into()),
+                    },
+                    CallArgRecord {
+                        ordinal: 1,
+                        kind: CallArgKind::Identifier,
+                        literal_value: Some("user".into()),
+                    },
+                    CallArgRecord {
+                        ordinal: 2,
+                        kind: CallArgKind::Other,
+                        literal_value: None,
+                    },
+                ],
             },
         ],
     };

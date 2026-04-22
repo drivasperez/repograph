@@ -16,8 +16,9 @@ use trustfall::provider::{
 };
 
 use crate::analysis::{
-    ArrowFunctionDecl, CallKindHint, CallSiteRecord, ClassDecl, EnumDecl, Export, ExportKind,
-    Facts, FunctionDecl, Import, InterfaceDecl, Method, MethodKind, TypeAliasDecl,
+    ArrowFunctionDecl, CallArgKind, CallArgRecord, CallKindHint, CallSiteRecord, ClassDecl,
+    EnumDecl, Export, ExportKind, Facts, FunctionDecl, Import, InterfaceDecl, Method, MethodKind,
+    TypeAliasDecl,
 };
 use crate::git::{FileChange as GitFileChange, WalkMode, is_binary_bytes};
 use crate::model::{
@@ -104,6 +105,12 @@ pub enum Vertex {
         file: Arc<FileRow>,
         record: Arc<CallSiteRecord>,
     },
+    CallArg {
+        rev: Arc<RevisionMeta>,
+        file: Arc<FileRow>,
+        call_site: Arc<CallSiteRecord>,
+        arg: Arc<CallArgRecord>,
+    },
     // r[impl schema.file-change]
     FileChange {
         rev: Arc<RevisionMeta>,
@@ -130,6 +137,7 @@ impl Vertex {
             Vertex::Import { .. } => "Import",
             Vertex::Export { .. } => "Export",
             Vertex::CallSite { .. } => "CallSite",
+            Vertex::CallArg { .. } => "CallArg",
             Vertex::FileChange { .. } => "FileChange",
         }
     }
@@ -518,6 +526,15 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 })
             }
 
+            // ---- CallArg ----
+            ("CallArg", p) => {
+                let prop = p.to_string();
+                resolve_property_with(contexts, move |v| match v {
+                    Vertex::CallArg { arg, .. } => call_arg_property(arg, &prop),
+                    _ => FieldValue::Null,
+                })
+            }
+
             // ---- FileChange ----
             ("FileChange", p) => {
                 let prop = p.to_string();
@@ -759,37 +776,25 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
             ("File", edge) if is_code_decl_edge(edge) => {
                 // r[impl api.adapter.batching]
                 //
-                // Collect the full context batch once so we can fetch facts for every
-                // file's blob in a single set of SQL queries (one per fact-kind table),
-                // rather than paying N×K round-trips for N files across K fact kinds.
+                // Earlier revisions collected the full context batch up-front and ran a
+                // single prefetch across every blob. That was fast on a warm cache but
+                // broke streaming (the first row of output had to wait for every File
+                // context to arrive) and added zero value on a cold cache, where the
+                // batched SELECT returned empty and every blob was subsequently parsed
+                // one-by-one anyway. We stream per-context instead; the in-process
+                // `facts_memo` + `FillCoordinator` still coalesce duplicate blob work.
+                // The explicit batch primitive is still available — callers who know
+                // they want to pre-hydrate can call
+                // `RepographModel::prefetch_facts_for_blobs` themselves.
                 let model = model.clone();
                 let edge = edge.to_string();
-                let collected: Vec<_> = contexts.collect();
-                let blobs: Vec<gix::ObjectId> = collected
-                    .iter()
-                    .filter_map(|ctx| match ctx.active_vertex() {
-                        Some(Vertex::File { row, .. }) => Some(row.blob_sha),
-                        _ => None,
-                    })
-                    .collect();
-                let _ = model.prefetch_facts_for_blobs(&blobs);
-                Box::new(collected.into_iter().map(move |ctx| {
-                    let iter: VertexIterator<'a, Vertex> = match ctx.active_vertex() {
-                        Some(Vertex::File { rev, row }) => match model
-                            .facts_for(&row.path, &row.blob_sha)
-                        {
-                            Ok(arc) => file_code_decl_edge(
-                                rev.clone(),
-                                row.clone(),
-                                &arc,
-                                &edge,
-                            ),
-                            Err(_) => Box::new(std::iter::empty()),
-                        },
-                        _ => Box::new(std::iter::empty()),
-                    };
-                    (ctx, iter)
-                }))
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { rev, row } => match model.facts_for(&row.path, &row.blob_sha) {
+                        Ok(arc) => file_code_decl_edge(rev.clone(), row.clone(), &arc, &edge),
+                        Err(_) => Box::new(std::iter::empty()),
+                    },
+                    _ => Box::new(std::iter::empty()),
+                })
             }
 
             // ---- File time-travel edges ----
@@ -818,6 +823,46 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                         // Rename-aware resolution: follow the rename chain forward from the
                         // vertex's own revision down to `target_sha`, then back up from
                         // `target_sha` toward the vertex.
+                        let resolved = resolve_path_at_revision(&model, &row.path, &target_sha);
+                        match resolved {
+                            Some(p) => {
+                                if let Some(&idx) = snap.files_by_path.get(&p) {
+                                    Box::new(std::iter::once(Vertex::File {
+                                        rev: Arc::new(snap.meta.clone()),
+                                        row: Arc::new(snap.files[idx].clone()),
+                                    }))
+                                } else {
+                                    Box::new(std::iter::empty())
+                                }
+                            }
+                            None => Box::new(std::iter::empty()),
+                        }
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            // Convenience edge: `File.atBranch(name: "main")` is just `atRevision(sha: <tip>)`
+            // with the sha lookup baked in, so callers don't have to shell out to git.
+            ("File", "atBranch") => {
+                let model = model.clone();
+                let branch = match _parameters.get("name") {
+                    Some(FieldValue::String(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                let target_sha = model
+                    .repo()
+                    .branch(&branch)
+                    .ok()
+                    .map(|rev| rev.sha())
+                    .unwrap_or_default();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::File { row, .. } => {
+                        if target_sha.is_empty() {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        }
+                        let Ok(snap) = model.snapshot(&target_sha) else {
+                            return Box::new(std::iter::empty()) as VertexIterator<'a, _>;
+                        };
                         let resolved = resolve_path_at_revision(&model, &row.path, &target_sha);
                         match resolved {
                             Some(p) => {
@@ -937,10 +982,45 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 })
             }
 
+            // ---- CallSite.args ----
+            ("CallSite", "args") => resolve_neighbors_with(contexts, |v| match v {
+                Vertex::CallSite { rev, file, record } => {
+                    let rev = rev.clone();
+                    let file = file.clone();
+                    let cs = record.clone();
+                    let args: Vec<Vertex> = record
+                        .args
+                        .iter()
+                        .cloned()
+                        .map(|a| Vertex::CallArg {
+                            rev: rev.clone(),
+                            file: file.clone(),
+                            call_site: cs.clone(),
+                            arg: Arc::new(a),
+                        })
+                        .collect();
+                    Box::new(args.into_iter()) as VertexIterator<'a, _>
+                }
+                _ => Box::new(std::iter::empty()),
+            }),
+
+            // ---- CallArg.callSite / CallArg.file ----
+            ("CallArg", "callSite") => resolve_neighbors_with(contexts, |v| match v {
+                Vertex::CallArg { rev, file, call_site, .. } => {
+                    Box::new(std::iter::once(Vertex::CallSite {
+                        rev: rev.clone(),
+                        file: file.clone(),
+                        record: call_site.clone(),
+                    }))
+                }
+                _ => Box::new(std::iter::empty()),
+            }),
+
             // ---- Back-edges on code-decl vertices ----
             (
                 "FunctionDecl" | "ArrowFunctionDecl" | "ClassDecl" | "InterfaceDecl"
-                | "TypeAliasDecl" | "EnumDecl" | "Method" | "Import" | "Export" | "CallSite",
+                | "TypeAliasDecl" | "EnumDecl" | "Method" | "Import" | "Export" | "CallSite"
+                | "CallArg",
                 "file",
             ) => resolve_neighbors_with(contexts, |v| match v {
                 Vertex::FunctionDecl { rev, file, .. }
@@ -952,7 +1032,8 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 | Vertex::Method { rev, file, .. }
                 | Vertex::Import { rev, file, .. }
                 | Vertex::Export { rev, file, .. }
-                | Vertex::CallSite { rev, file, .. } => {
+                | Vertex::CallSite { rev, file, .. }
+                | Vertex::CallArg { rev, file, .. } => {
                     Box::new(std::iter::once(Vertex::File {
                         rev: rev.clone(),
                         row: file.clone(),
@@ -1500,6 +1581,28 @@ fn call_site_property(record: &CallSiteRecord, p: &str) -> FieldValue {
     }
 }
 
+fn call_arg_property(arg: &CallArgRecord, p: &str) -> FieldValue {
+    match p {
+        "ordinal" => FieldValue::Int64(arg.ordinal as i64),
+        "kind" => FieldValue::String(
+            match arg.kind {
+                CallArgKind::String => "string",
+                CallArgKind::Number => "number",
+                CallArgKind::Boolean => "boolean",
+                CallArgKind::Null => "null",
+                CallArgKind::Identifier => "identifier",
+                CallArgKind::Other => "other",
+            }
+            .into(),
+        ),
+        "literalValue" => match &arg.literal_value {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
+        _ => FieldValue::Null,
+    }
+}
+
 fn export_property(d: &Export, p: &str) -> FieldValue {
     match p {
         "kind" => FieldValue::String(
@@ -1564,6 +1667,7 @@ mod schema_invariant_tests {
             Vertex::Import { rev, .. } => Some(rev),
             Vertex::Export { rev, .. } => Some(rev),
             Vertex::CallSite { rev, .. } => Some(rev),
+            Vertex::CallArg { rev, .. } => Some(rev),
             Vertex::FileChange { rev, .. } => Some(rev),
         }
     }

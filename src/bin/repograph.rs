@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use repograph::git::WalkMode;
 use repograph::model::{IndexEvent, RepographModel, WarmScope};
-use repograph::trustfall_adapter::{execute_query, schema_sdl};
+use repograph::trustfall_adapter::{RepographAdapter, schema, schema_sdl};
 use trustfall::FieldValue;
 
 fn main() -> ExitCode {
@@ -63,7 +63,7 @@ fn print_usage() {
 commands:
     repograph warm   <repo> [--scope head|branch:<name>|range:<from>..<to>|all]
     repograph index  <repo> [--branch <name>] [--first-parent]   (legacy alias)
-    repograph query  <repo> <graphql>
+    repograph query  <repo> <graphql> [--limit N] [--var NAME=VALUE]...
     repograph head   <repo>
     repograph schema"
     );
@@ -197,27 +197,98 @@ fn run_warm(model: &Arc<RepographModel>, scope: &WarmScope) -> Result<(), String
 }
 
 fn cmd_query(args: &[String]) -> Result<(), String> {
-    if args.len() != 2 {
-        return Err("usage: repograph query <repo> <graphql>".into());
-    }
-    let repo = PathBuf::from(&args[0]);
-    let query = &args[1];
-    let model = open_model(&repo)?;
-    let rows = execute_query(model, query, BTreeMap::new())?;
-    let mut out = std::io::stdout().lock();
-    for row in rows {
-        write!(out, "{{").map_err(|e| e.to_string())?;
-        let mut first = true;
-        for (k, v) in &row {
-            if !first {
-                write!(out, ", ").map_err(|e| e.to_string())?;
+    // Parse flags.
+    let mut positional: Vec<&str> = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut vars: BTreeMap<String, FieldValue> = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--limit requires a value".to_string())?;
+                limit = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("--limit must be a non-negative integer, got {raw}"))?,
+                );
             }
-            first = false;
-            write!(out, "\"{k}\": {}", render_value(v)).map_err(|e| e.to_string())?;
+            "--var" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--var requires a NAME=VALUE argument".to_string())?;
+                let (name, value) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--var expects NAME=VALUE, got {raw}"))?;
+                // Autodetect: integer literals → Int64, `true`/`false` → Boolean,
+                // everything else → String. Good enough for typical use; callers who
+                // need explicit typing can quote or format upstream.
+                let field = if let Ok(n) = value.parse::<i64>() {
+                    FieldValue::Int64(n)
+                } else if value == "true" {
+                    FieldValue::Boolean(true)
+                } else if value == "false" {
+                    FieldValue::Boolean(false)
+                } else {
+                    FieldValue::String(value.into())
+                };
+                vars.insert(name.to_string(), field);
+            }
+            other => positional.push(other),
         }
-        writeln!(out, "}}").map_err(|e| e.to_string())?;
+        i += 1;
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: repograph query <repo> <graphql> [--limit N] [--var NAME=VALUE]...".into(),
+        );
+    }
+    let repo = PathBuf::from(positional[0]);
+    let query = positional[1];
+    let model = open_model(&repo)?;
+
+    // Stream rows straight from Trustfall's iterator so the first match prints as soon
+    // as the adapter resolves it. When the consumer (shell `| head`, or the `--limit`
+    // cap below) stops pulling, Trustfall stops producing — the adapter's lazy-fill
+    // work on later blobs is never done.
+    let adapter = Arc::new(RepographAdapter::new(model));
+    let rows = trustfall::execute_query(schema(), adapter, query, vars)
+        .map_err(|e| format!("{e:#}"))?;
+    let mut out = std::io::stdout().lock();
+    let mut printed = 0usize;
+    for row in rows {
+        if let Some(cap) = limit
+            && printed >= cap
+        {
+            break;
+        }
+        // `write!` on a closed stdout (e.g. `| head -N` exiting) yields BrokenPipe —
+        // treat it as a clean end-of-stream rather than an error.
+        let line = render_row(&row);
+        match writeln!(out, "{line}") {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+        printed += 1;
     }
     Ok(())
+}
+
+fn render_row(row: &BTreeMap<Arc<str>, FieldValue>) -> String {
+    let mut buf = String::from("{");
+    let mut first = true;
+    for (k, v) in row {
+        if !first {
+            buf.push_str(", ");
+        }
+        first = false;
+        buf.push_str(&format!("\"{k}\": {}", render_value(v)));
+    }
+    buf.push('}');
+    buf
 }
 
 fn open_model(repo: &Path) -> Result<Arc<RepographModel>, String> {

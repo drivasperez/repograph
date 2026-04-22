@@ -20,7 +20,7 @@ mod backend;
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
 // r[impl cache.schema.version-table]
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Binary-format version of a `Facts` entry. Bumping this forces cached rows to be
 /// re-parsed because the analyzer row's `facts_format_version` will no longer match.
@@ -582,6 +582,26 @@ impl<'c> IndexTransaction<'c> {
                 mode: entry.mode,
             },
         )
+    }
+
+    /// Bulk variant — prepare once, execute many. Use this when you have a batch of
+    /// entries (e.g. persisting an entire tree listing for a commit); per-call
+    /// `upsert_tree_entry` re-parses the statement each time.
+    // r[impl cache.lazy.tree-listings-table]
+    pub fn upsert_tree_entries_bulk(
+        &self,
+        commit_sha: &[u8],
+        entries: &[CachedTreeEntry],
+    ) -> Result<(), CacheError> {
+        let rows: Vec<backend::TreeListingRow> = entries
+            .iter()
+            .map(|e| backend::TreeListingRow {
+                path: e.path.clone(),
+                blob_sha: e.blob_sha.clone(),
+                mode: e.mode,
+            })
+            .collect();
+        backend::upsert_tree_rows_bulk(&self.guard, commit_sha, &rows)
     }
 
     pub fn upsert_diff_record(

@@ -91,6 +91,7 @@ type File {
 
     history: [FileChange!]!
     atRevision(sha: String!): File
+    atBranch(name: String!): File
     firstRevision: Revision
     latestChange: FileChange
 }
@@ -203,5 +204,22 @@ type CallSite {
     column: Int!
     # Coarse shape hint: "simple" | "property" | "new" | "super".
     callKindHint: String!
+    # Positional arguments in source order. Every argument produces exactly one
+    # CallArg vertex; complex shapes (objects, nested calls, templates with
+    # interpolation, spread) are recorded with kind = "other".
+    args: [CallArg!]!
     file: File!
+}
+
+# One positional argument on a call site.
+type CallArg {
+    # 0-based position within the call's argument list.
+    ordinal: Int!
+    # "string" | "number" | "boolean" | "null" | "identifier" | "other"
+    kind: String!
+    # For kind in {string, number, boolean, null}: the canonical literal text.
+    # For kind = "identifier": the identifier's name.
+    # For kind = "other": null.
+    literalValue: String
+    callSite: CallSite!
 }

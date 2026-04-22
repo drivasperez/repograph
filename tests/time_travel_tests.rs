@@ -412,3 +412,27 @@ fn file_change_propagates_binary_flag_and_null_line_counts() {
     assert_eq!(field_int_opt(r, "removedLines"), None);
     assert_eq!(field_str(r, "kind"), "modified");
 }
+
+// r[verify schema.file.time-travel]
+#[test]
+fn at_branch_resolves_file_at_branch_tip() {
+    let mut f = FixtureRepo::new();
+    f.write("a.ts", "export const a = 1;
+");
+    f.commit("c1", "c1");
+    // HEAD and main should be the same so `atBranch("main")` just returns the same file.
+    let model = model_for(&f);
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Head { file(path: "a.ts") {
+                atBranch(name: "main") { path: relativePath @output }
+            } }
+        }
+        "#,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(field_str(&rows[0], "path"), "a.ts");
+}
+

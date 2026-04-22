@@ -394,6 +394,59 @@ class Service {
 
 // r[verify analysis.facts.call-sites]
 #[test]
+fn call_site_args_capture_literals_and_identifiers() {
+    use repograph::analysis::CallArgKind;
+
+    let src = r#"
+function top(user: string) {
+    permissions.check("user:delete", user, { strict: true });
+    featureFlags.enabled(`experiment:alpha`);
+    logger.info("no args here");
+    logger.info();
+}
+"#;
+    let f = facts("args.ts", src);
+    let check = f
+        .call_sites
+        .iter()
+        .find(|cs| cs.method_name == "check")
+        .expect("permissions.check missing");
+    assert_eq!(check.args.len(), 3);
+    // arg 0: string literal
+    assert_eq!(check.args[0].kind, CallArgKind::String);
+    assert_eq!(check.args[0].literal_value.as_deref(), Some("user:delete"));
+    // arg 1: identifier reference
+    assert_eq!(check.args[1].kind, CallArgKind::Identifier);
+    assert_eq!(check.args[1].literal_value.as_deref(), Some("user"));
+    // arg 2: object literal -> Other
+    assert_eq!(check.args[2].kind, CallArgKind::Other);
+    assert!(check.args[2].literal_value.is_none());
+
+    // Template literal with no interpolation is captured as a string.
+    let enabled = f
+        .call_sites
+        .iter()
+        .find(|cs| cs.method_name == "enabled")
+        .expect("featureFlags.enabled missing");
+    assert_eq!(enabled.args.len(), 1);
+    assert_eq!(enabled.args[0].kind, CallArgKind::String);
+    assert_eq!(
+        enabled.args[0].literal_value.as_deref(),
+        Some("experiment:alpha")
+    );
+
+    // The zero-arg call has an empty args vec.
+    let noargs = f
+        .call_sites
+        .iter()
+        .filter(|cs| cs.method_name == "info")
+        .find(|cs| cs.args.is_empty())
+        .expect("zero-arg logger.info missing");
+    assert!(noargs.args.is_empty());
+}
+
+// r[verify analysis.facts.call-sites]
+#[test]
 fn call_sites_inside_callback_bodies_are_captured() {
     let src = r#"
 import { list } from 'x';

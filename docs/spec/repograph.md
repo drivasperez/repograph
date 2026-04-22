@@ -109,14 +109,14 @@ On open, the database MUST be configured with a `threads` value matched to the h
 
 ### 4.1a Open Semantics
 
-r[cache.open.eager-commit-dag]
-`Cache::open` MUST populate the commit DAG (one row per commit: sha, author, committer_ts, parent shas) eagerly before returning. This is the only eager materialization; everything else fills lazily on query.
+r[cache.open.lazy-commit-dag]
+`Cache::open` / `RepographModel::open` MUST NOT walk the repository's commit graph eagerly. Commit headers and parent edges populate lazily: the first time a query touches a commit that isn't in the cache, the model hydrates it from gix and writes it through. This keeps opens O(1) regardless of repo history depth — a HEAD-only query pays for HEAD plus whatever commits `snapshot()` / `changes_at()` subsequently request, and nothing else. (Prior revisions of this spec mandated eager walking; on large repos that cost dominated every open, so the requirement was flipped.)
 
 r[cache.open.no-index-phase]
 `Cache::open` MUST NOT require a prior `repograph index` invocation. A freshly-opened cache against an unseen repository MUST be queryable immediately; missing data fills lazily.
 
 r[cache.open.warm-optional]
-The library MAY expose a `Cache::warm(scope)` primitive that proactively triggers the same lazy-fill paths that queries would. `warm` MUST NOT be a precondition of any query; it's a latency optimization only.
+The library MAY expose a `Cache::warm(scope)` primitive that proactively triggers the same lazy-fill paths that queries would. `warm` MUST NOT be a precondition of any query; it's a latency optimization only. In particular, history-heavy analytical queries that benefit from a populated commit DAG SHOULD be preceded by `warm --scope branch:<name>` or `warm --scope all`.
 
 ### 4.2 Schema and Migrations
 

@@ -183,119 +183,15 @@ impl RepographModel {
             fill_coord: FillCoordinator::new(),
             parse_progress: Mutex::new(None),
         };
-        model.populate_commit_dag()?;
+        // Intentionally no eager commit-DAG walk here. Every call-site that needs a
+        // commit header falls through `commit_meta()`, which hydrates on demand from
+        // gix and upserts. Users who want the DAG pre-warmed for analytical history
+        // queries can run `warm --scope branch:<name>` or similar; baking it into
+        // `open` made every HEAD-only query pay for it.
+        // r[impl cache.open.lazy-commit-dag]
         Ok(model)
     }
 
-    /// Walk HEAD + every local branch tip (`refs/heads/*`) and populate the
-    /// `commits` + `commit_parents` tables. Idempotent via `INSERT OR IGNORE`.
-    ///
-    /// The walk is **narrow by design** — only local branches and HEAD, not tags or
-    /// remote-tracking branches. A 50k-commit repo with hundreds of tags would
-    /// triple- or quadruple-count its history without the narrow scope. Commits reached
-    /// only via tags or remotes are hydrated lazily through [`Self::commit_meta`] on
-    /// first query.
-    ///
-    /// The whole walk runs in a single write transaction; without it, DuckDB
-    /// auto-commits each row and write traffic explodes (user-visible as "3 GB of disk
-    /// activity for a query that only touches HEAD").
-    // r[impl cache.open.eager-commit-dag]
-    fn populate_commit_dag(&self) -> Result<(), ModelError> {
-        use std::collections::HashSet;
-
-        let gix = self.repo.gix();
-        let mut tips: Vec<gix::ObjectId> = Vec::new();
-        if let Ok(head) = gix.head_commit() {
-            tips.push(head.id);
-        }
-        if let Ok(platform) = gix.references() {
-            if let Ok(iter) = platform.prefixed("refs/heads/") {
-                for rref in iter {
-                    let Ok(mut rref) = rref else { continue };
-                    if let Ok(id) = rref.peel_to_id_in_place() {
-                        let obj = match gix.find_object(id.detach()) {
-                            Ok(o) => o,
-                            Err(_) => continue,
-                        };
-                        if let Ok(commit) = obj.peel_to_kind(gix::object::Kind::Commit) {
-                            tips.push(commit.id);
-                        }
-                    }
-                }
-            }
-        }
-
-        if tips.is_empty() {
-            return Ok(());
-        }
-
-        let mut visited: HashSet<gix::ObjectId> = HashSet::new();
-        let mut stack: Vec<gix::ObjectId> = tips;
-
-        // One transaction spans the whole walk — dramatic write-volume reduction vs.
-        // the previous per-commit auto-commit path.
-        let tx = self.cache.begin_batch()?;
-        while let Some(id) = stack.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let sha_bytes = id.as_slice().to_vec();
-            if self.cache_reader.commit_header(&sha_bytes)?.is_some() {
-                // Already in cache: chase parents so we don't re-visit, but skip the
-                // insert.
-                let parents = self.cache_reader.commit_parents(&sha_bytes)?;
-                for p in parents {
-                    if let Ok(oid) = gix::ObjectId::try_from(p.as_slice())
-                        && !visited.contains(&oid)
-                    {
-                        stack.push(oid);
-                    }
-                }
-                continue;
-            }
-            let commit = gix
-                .find_commit(id)
-                .map_err(|e| GitError::Object(e.to_string()))?;
-            let author = commit
-                .author()
-                .map_err(|e| GitError::Object(e.to_string()))?;
-            let committer = commit
-                .committer()
-                .map_err(|e| GitError::Object(e.to_string()))?;
-            let authored_ts = author
-                .time()
-                .map_err(|e| GitError::Object(e.to_string()))?
-                .seconds;
-            let committer_ts = committer
-                .time()
-                .map_err(|e| GitError::Object(e.to_string()))?
-                .seconds;
-            let message_raw = commit
-                .message_raw()
-                .map_err(|e| GitError::Object(e.to_string()))?
-                .to_vec();
-            let header = CommitHeader {
-                sha: sha_bytes,
-                author_name: author.name.to_string(),
-                author_email: author.email.to_string(),
-                authored_ts,
-                committer_ts,
-                message_raw,
-            };
-            let parent_ids: Vec<gix::ObjectId> =
-                commit.parent_ids().map(|p| p.detach()).collect();
-            let parents_bytes: Vec<Vec<u8>> =
-                parent_ids.iter().map(|p| p.as_slice().to_vec()).collect();
-            tx.upsert_commit(&header, &parents_bytes)?;
-            for p in parent_ids {
-                if !visited.contains(&p) {
-                    stack.push(p);
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
 
     /// Trait-dispatched read access to the cache. Downstream layers prefer this over the
     /// concrete [`Cache`] so they stay decoupled from the current backend.
@@ -860,22 +756,16 @@ impl RepographModel {
                     .revision(&sha_owned)
                     .map_err(|_| ModelError::RevisionNotFound(sha_owned.clone()))?;
                 let entries = repo.list_tree(&rev)?;
+                let cached: Vec<CachedTreeEntry> = entries
+                    .iter()
+                    .map(|e| CachedTreeEntry {
+                        path: e.path.clone(),
+                        blob_sha: e.blob_sha.as_slice().to_vec(),
+                        mode: file_mode_to_code(e.mode),
+                    })
+                    .collect();
                 let tx = cache.begin_batch()?;
-                for TreeEntry {
-                    path,
-                    blob_sha,
-                    mode,
-                } in &entries
-                {
-                    tx.upsert_tree_entry(
-                        &sha_bytes_owned,
-                        &CachedTreeEntry {
-                            path: path.clone(),
-                            blob_sha: blob_sha.as_slice().to_vec(),
-                            mode: file_mode_to_code(*mode),
-                        },
-                    )?;
-                }
+                tx.upsert_tree_entries_bulk(&sha_bytes_owned, &cached)?;
                 tx.set_materialization_flag(&sha_bytes_owned, MaterializationKind::Tree)?;
                 tx.commit()?;
                 Ok(())
@@ -887,15 +777,21 @@ impl RepographModel {
         if let Some(e) = err_slot.lock().unwrap().take() {
             return Err(e);
         }
-        // Read fresh from cache.
-        let rows = self.cache_reader.tree_rows(sha_bytes)?;
-        Ok(rows
+        // Read straight from gix into FileRows. We've just persisted the same data, so
+        // re-reading from the cache is redundant (and slow — 27 k rows through a
+        // SELECT is another several seconds). A concurrent waiter will pick up what we
+        // wrote on its next cache_reader::tree_rows call.
+        let rev = self
+            .repo
+            .revision(sha)
+            .map_err(|_| ModelError::RevisionNotFound(sha.to_string()))?;
+        let entries = self.repo.list_tree(&rev)?;
+        Ok(entries
             .into_iter()
-            .map(|row| FileRow {
-                path: row.path,
-                blob_sha: ObjectId::try_from(row.blob_sha.as_slice())
-                    .expect("blob sha column is always 20 bytes"),
-                mode: file_mode_from_code(row.mode),
+            .map(|e| FileRow {
+                path: e.path,
+                blob_sha: e.blob_sha,
+                mode: e.mode,
             })
             .collect())
     }

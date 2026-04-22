@@ -316,6 +316,7 @@ mod tests {
             line: 1,
             column: 1,
             call_kind_hint: kind,
+            args: vec![],
         }
     }
 

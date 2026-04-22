@@ -74,6 +74,40 @@ pub struct CallSiteRecord {
     pub column: u32,
     /// Coarse shape hint — `simple`, `property`, `new`, `super`.
     pub call_kind_hint: CallKindHint,
+    /// Positional arguments to the call. Literals (string, number, boolean, null) keep
+    /// their value in `literal_value`; identifier references keep their name; more
+    /// complex shapes (object / array / nested call / template with interpolation)
+    /// drop through to [`CallArgKind::Other`] with a null literal. Spread arguments
+    /// are emitted as `Other`. Enables keyed-call queries — permission checks,
+    /// feature flags, logger tags — without a second parser pass.
+    pub args: Vec<CallArgRecord>,
+}
+
+/// One positional argument on a [`CallSiteRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallArgRecord {
+    /// 0-based position within the call's argument list.
+    pub ordinal: u32,
+    pub kind: CallArgKind,
+    /// For literal/identifier kinds, the canonical string form (the literal's text,
+    /// or the identifier's name). Null for [`CallArgKind::Other`].
+    pub literal_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallArgKind {
+    /// Plain string literal or template literal with no interpolation.
+    String,
+    /// Numeric literal. `literal_value` is the decimal text.
+    Number,
+    /// `true` or `false`.
+    Boolean,
+    /// `null` literal. `literal_value` is always `"null"`.
+    Null,
+    /// Bare identifier reference (e.g. `someVar`). `literal_value` is the name.
+    Identifier,
+    /// Anything else — object/array/call/template-with-interpolation/spread/etc.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1116,6 +1150,7 @@ mod extract {
         ) {
             let line = lines.line_for(call.span.start);
             let column = lines.column_for(call.span.start);
+            let call_args = extract_call_args(&call.arguments);
             match &call.callee {
                 Expression::Identifier(id) => {
                     out.push(CallSiteRecord {
@@ -1125,6 +1160,7 @@ mod extract {
                         line,
                         column,
                         call_kind_hint: CallKindHint::Simple,
+                        args: call_args.clone(),
                     });
                 }
                 Expression::StaticMemberExpression(member) => {
@@ -1134,15 +1170,25 @@ mod extract {
                             (Some(obj_id.name.to_string()), CallKindHint::Property)
                         }
                         Expression::ThisExpression(_) => (
-                            // When inside a class method, `this` resolves to the class
-                            // name so the resolver has somewhere to look. Outside a
-                            // class the receiver is left as the literal `this`.
+                            // Bare `this.method()`: substitute the enclosing class
+                            // name so the resolver's this-method lookup works. For
+                            // deeper chains (`this.permissions.check()`) the
+                            // substitution is suppressed below; we render `this`
+                            // literally so the chain is queryable as source text.
                             class_name.map(|s| s.to_string()).or(Some("this".into())),
                             CallKindHint::Property,
                         ),
                         Expression::Super(_) => {
                             (Some("super".into()), CallKindHint::Super)
                         }
+                        // `a.b.c(…)` / `ctx.permissions.check(…)` / `this.permissions.x(…)`
+                        // — render the whole object chain as dot-path text so downstream
+                        // queries can filter on e.g. `receiverSyntax = "this.permissions"`.
+                        Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_) => (
+                            render_member_chain(&member.object),
+                            CallKindHint::Property,
+                        ),
                         _ => (None, CallKindHint::Property),
                     };
                     out.push(CallSiteRecord {
@@ -1152,6 +1198,7 @@ mod extract {
                         line,
                         column,
                         call_kind_hint: kind,
+                        args: call_args.clone(),
                     });
                 }
                 Expression::Super(_) => {
@@ -1162,6 +1209,7 @@ mod extract {
                         line,
                         column,
                         call_kind_hint: CallKindHint::Super,
+                        args: call_args.clone(),
                     });
                 }
                 _ => {}
@@ -1206,6 +1254,7 @@ mod extract {
         ) {
             let line = lines.line_for(new_expr.span.start);
             let column = lines.column_for(new_expr.span.start);
+            let call_args = extract_call_args(&new_expr.arguments);
             if let Expression::Identifier(id) = &new_expr.callee {
                 out.push(CallSiteRecord {
                     caller_ordinal: caller.to_string(),
@@ -1214,6 +1263,7 @@ mod extract {
                     line,
                     column,
                     call_kind_hint: CallKindHint::New,
+                    args: call_args,
                 });
             }
             for arg in &new_expr.arguments {
@@ -1243,6 +1293,73 @@ mod extract {
                         }
                     }
                 }
+            }
+        }
+
+        /// Walk a call's argument list, classifying each position into a
+        /// [`CallArgRecord`]. Spread elements and anything that isn't a bare literal
+        /// or identifier are recorded as [`CallArgKind::Other`] with a null value —
+        /// we still emit a row so `args.length` stays meaningful.
+        fn extract_call_args<'a>(
+            args: &oxc_allocator::Vec<'a, Argument<'a>>,
+        ) -> Vec<CallArgRecord> {
+            let mut out = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let ordinal = i as u32;
+                let (kind, literal_value) = match arg {
+                    Argument::SpreadElement(_) => (CallArgKind::Other, None),
+                    other => match other.as_expression() {
+                        Some(Expression::StringLiteral(s)) => {
+                            (CallArgKind::String, Some(s.value.to_string()))
+                        }
+                        Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => (
+                            CallArgKind::String,
+                            t.quasis.first().map(|q| q.value.raw.to_string()),
+                        ),
+                        Some(Expression::NumericLiteral(n)) => {
+                            (CallArgKind::Number, Some(n.raw.map(|r| r.to_string()).unwrap_or_else(|| n.value.to_string())))
+                        }
+                        Some(Expression::BooleanLiteral(b)) => (
+                            CallArgKind::Boolean,
+                            Some(if b.value { "true" } else { "false" }.into()),
+                        ),
+                        Some(Expression::NullLiteral(_)) => {
+                            (CallArgKind::Null, Some("null".into()))
+                        }
+                        Some(Expression::Identifier(id)) => {
+                            (CallArgKind::Identifier, Some(id.name.to_string()))
+                        }
+                        _ => (CallArgKind::Other, None),
+                    },
+                };
+                out.push(CallArgRecord {
+                    ordinal,
+                    kind,
+                    literal_value,
+                });
+            }
+            out
+        }
+
+        /// Render a chained member-access expression as dot-text — `this.permissions`,
+        /// `ctx.user.id`, `foo.bar[…]` — preserving `this` literally (no class-name
+        /// substitution, because deeper chains don't benefit from the resolver's
+        /// this-method shortcut). Returns `None` when the chain ends in something
+        /// the analyzer can't render compactly (e.g. a nested call or a literal).
+        fn render_member_chain<'a>(expr: &Expression<'a>) -> Option<String> {
+            match expr {
+                Expression::Identifier(id) => Some(id.name.to_string()),
+                Expression::ThisExpression(_) => Some("this".into()),
+                Expression::Super(_) => Some("super".into()),
+                Expression::StaticMemberExpression(m) => {
+                    let base = render_member_chain(&m.object)?;
+                    Some(format!("{}.{}", base, m.property.name))
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    let base = render_member_chain(&m.object)?;
+                    Some(format!("{}[\u{2026}]", base))
+                }
+                _ => None,
             }
         }
 

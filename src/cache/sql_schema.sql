@@ -241,3 +241,13 @@ CREATE TABLE call_sites (
     call_kind_hint TEXT NOT NULL,
     PRIMARY KEY (blob_sha, analyzer_id, ordinal)
 );
+
+CREATE TABLE call_site_args (
+    blob_sha BLOB NOT NULL,
+    analyzer_id INTEGER NOT NULL,
+    call_site_ordinal INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    literal_value TEXT,
+    PRIMARY KEY (blob_sha, analyzer_id, call_site_ordinal, ordinal)
+);

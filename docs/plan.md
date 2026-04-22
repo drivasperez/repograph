@@ -64,6 +64,13 @@ tracey daemon .
 tracey status
 ```
 
+## Worked examples
+
+[`queries.md`](queries.md) — a cookbook of Trustfall + SQL queries to try, from
+cold-cache sanity checks through God-class detection. Starts with the two example
+scripts in the repo root (`query.sh`, `query-diff.sh`) and adds a dozen or so more
+across fan-in, audits, history archaeology, and analytical SQL.
+
 ## Reference prototypes (consult; do not import)
 
 - `/Users/drpz/dev/varves` — time-travel + statistical analysis. No Trustfall.
