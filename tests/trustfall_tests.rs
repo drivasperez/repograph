@@ -502,6 +502,98 @@ fn cross_file_named_import_resolves_via_trustfall() {
     assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
 }
 
+// r[verify callgraph.resolver.default-import]
+#[test]
+fn default_import_resolves_via_trustfall() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/helpers.ts",
+        "export default function doWork() {}\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import doWork from \"./helpers\";\n\
+         export function handle() { doWork(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    resolvedTo {
+                        fnName: name @output
+                        file {
+                            targetPath: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| field_str(r, "path") == "src/handler.ts" && field_str(r, "method") == "doWork")
+        .expect("doWork call site should appear");
+    assert_eq!(field_str(row, "status"), "resolved");
+    assert_eq!(field_str(row, "fnName"), "doWork");
+    assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
+}
+
+// r[verify callgraph.resolver.namespace-import]
+#[test]
+fn namespace_import_resolves_via_trustfall() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/helpers.ts",
+        "export function ping() {}\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import * as helpers from \"./helpers\";\n\
+         export function handle() { helpers.ping(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                callSites {
+                    method: methodName @output
+                    receiver: receiverSyntax @output
+                    status: resolutionStatus @output
+                    resolvedTo {
+                        fnName: name @output
+                        file {
+                            targetPath: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| field_str(r, "path") == "src/handler.ts" && field_str(r, "method") == "ping")
+        .expect("helpers.ping() should appear");
+    assert_eq!(field_str(row, "receiver"), "helpers");
+    assert_eq!(field_str(row, "status"), "resolved");
+    assert_eq!(field_str(row, "fnName"), "ping");
+    assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
+}
+
 // r[verify callgraph.correctness.resolution-status-visible]
 #[test]
 fn external_bare_specifier_surface_carries_module_name() {

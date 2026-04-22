@@ -472,14 +472,24 @@ impl CrossFileResolver {
             })
             .collect();
 
-        // (local_name) → (specifier, imported_name_in_target_module).
+        // Local-name → (specifier, imported_name_in_target_module).
         let mut named_imports: HashMap<&str, (&str, &str)> = HashMap::new();
+        // Local-name → specifier, for default and namespace imports (whose "imported
+        // name" in the target is `"default"` / an iterated property lookup).
+        let mut default_imports: HashMap<&str, &str> = HashMap::new();
+        let mut namespace_imports: HashMap<&str, &str> = HashMap::new();
         for imp in &facts.imports {
             for named in &imp.named_imports {
                 named_imports.insert(
                     named.local.as_str(),
                     (imp.specifier.as_str(), named.imported.as_str()),
                 );
+            }
+            if let Some(local) = imp.default_local.as_deref() {
+                default_imports.insert(local, imp.specifier.as_str());
+            }
+            if let Some(local) = imp.namespace_local.as_deref() {
+                namespace_imports.insert(local, imp.specifier.as_str());
             }
         }
 
@@ -493,6 +503,8 @@ impl CrossFileResolver {
                     &functions,
                     &arrows,
                     &named_imports,
+                    &default_imports,
+                    &namespace_imports,
                     &class_methods,
                 )
             })
@@ -512,6 +524,8 @@ impl CrossFileResolver {
         functions: &HashMap<&str, usize>,
         arrows: &HashMap<&str, usize>,
         named_imports: &HashMap<&str, (&str, &str)>,
+        default_imports: &HashMap<&str, &str>,
+        namespace_imports: &HashMap<&str, &str>,
         class_methods: &BTreeMap<String, HashMap<String, (usize, usize)>>,
     ) -> ResolvedCall {
         match cs.call_kind_hint {
@@ -530,6 +544,11 @@ impl CrossFileResolver {
                     named_imports.get(cs.method_name.as_str())
                 {
                     return self.resolve_import_call(cs, specifier, imported, from_path);
+                }
+                // `import foo from './m'; foo()` — the target's `"default"` export.
+                // r[impl callgraph.resolver.default-import]
+                if let Some(&specifier) = default_imports.get(cs.method_name.as_str()) {
+                    return self.resolve_import_call(cs, specifier, "default", from_path);
                 }
                 unresolved(cs.clone())
             }
@@ -550,11 +569,25 @@ impl CrossFileResolver {
                         }),
                     };
                 }
-                // Namespace-style external: `import * as ns from "m"; ns.fn()` —
-                // with a bare specifier. v0.1 Facts don't capture the local name for a
-                // namespace import, so we can only hit this via the NamedImports map
-                // when it happens to also include a matching named binding. Fall through
-                // to unresolved for now; a richer `Import` fact record is the next step.
+                // `import * as ns from '…'; ns.fn()` — resolve `fn` as an export of
+                // the target module. External specifiers still classify as
+                // `ExternalModule` so downstream tools see the npm dependency.
+                // r[impl callgraph.resolver.namespace-import]
+                if let Some(receiver) = &cs.receiver_syntax
+                    && let Some(&specifier) = namespace_imports.get(receiver.as_str())
+                {
+                    return self.resolve_import_call(
+                        cs,
+                        specifier,
+                        cs.method_name.as_str(),
+                        from_path,
+                    );
+                }
+                // Legacy shim: a named import being property-accessed with a bare
+                // specifier still counts as `ExternalModule`. This covers
+                // `import React from "react"; React.useState()` where the default
+                // import is used namespace-style — both default_local (see above)
+                // and this path classify externally.
                 if let Some(receiver) = &cs.receiver_syntax
                     && let Some(&(specifier, _)) = named_imports.get(receiver.as_str())
                     && is_bare_specifier(specifier)
@@ -1382,6 +1415,128 @@ mod tests {
         let a = resolver.resolve_file("src/a.ts", &caller_sha, &caller_facts);
         let b = resolver.resolve_file("src/a.ts", &caller_sha, &caller_facts);
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    // r[verify callgraph.resolver.default-import]
+    #[test]
+    fn default_import_resolves_to_target_default_export() {
+        let caller_sha = sha(1);
+        let target_sha = sha(2);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![default_import("./mod", "defaulty")],
+            call_sites: vec![site("<module>", None, "defaulty", CallKindHint::Simple)],
+            ..Default::default()
+        });
+        let target_facts = Arc::new(Facts {
+            function_decls: vec![FunctionDecl {
+                name: Some("theDefault".into()),
+                is_exported: true,
+                is_async: false,
+                loc: loc(),
+            }],
+            exports: vec![Export {
+                kind: ExportKind::Default {
+                    name: Some("theDefault".into()),
+                },
+                loc: loc(),
+            }],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        map.insert(target_sha, target_facts);
+        let resolver = make_resolver(
+            &[("a.ts", caller_sha), ("mod.ts", target_sha)],
+            map,
+        );
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::Resolved);
+        assert!(matches!(
+            &resolved[0].target,
+            Some(ResolvedTarget::CrossFileFunction { name, .. }) if name == "theDefault"
+        ));
+    }
+
+    // r[verify callgraph.resolver.default-import]
+    #[test]
+    fn bare_default_import_is_external() {
+        let caller_sha = sha(1);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![default_import("react", "React")],
+            call_sites: vec![site("<module>", None, "React", CallKindHint::Simple)],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        let resolver = make_resolver(&[("a.ts", caller_sha)], map);
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::ExternalModule);
+    }
+
+    // r[verify callgraph.resolver.namespace-import]
+    #[test]
+    fn namespace_import_property_call_resolves_to_target_export() {
+        let caller_sha = sha(1);
+        let target_sha = sha(2);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![namespace_import("./mod", "ns")],
+            call_sites: vec![site(
+                "<module>",
+                Some("ns"),
+                "ping",
+                CallKindHint::Property,
+            )],
+            ..Default::default()
+        });
+        let target_facts = Arc::new(Facts {
+            function_decls: vec![FunctionDecl {
+                name: Some("ping".into()),
+                is_exported: true,
+                is_async: false,
+                loc: loc(),
+            }],
+            exports: vec![Export {
+                kind: ExportKind::Named {
+                    names: vec!["ping".into()],
+                },
+                loc: loc(),
+            }],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        map.insert(target_sha, target_facts);
+        let resolver = make_resolver(
+            &[("a.ts", caller_sha), ("mod.ts", target_sha)],
+            map,
+        );
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::Resolved);
+        assert!(matches!(
+            &resolved[0].target,
+            Some(ResolvedTarget::CrossFileFunction { name, .. }) if name == "ping"
+        ));
+    }
+
+    // r[verify callgraph.resolver.namespace-import]
+    #[test]
+    fn bare_namespace_import_property_call_is_external() {
+        let caller_sha = sha(1);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![namespace_import("lodash", "_")],
+            call_sites: vec![site(
+                "<module>",
+                Some("_"),
+                "debounce",
+                CallKindHint::Property,
+            )],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        let resolver = make_resolver(&[("a.ts", caller_sha)], map);
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::ExternalModule);
     }
 
     #[test]
