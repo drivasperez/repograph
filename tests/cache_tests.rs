@@ -27,7 +27,7 @@ fn open_creates_schema_and_is_idempotent() {
     let path = td.path().join(".repograph/index.db");
     let cache = Cache::open(&path).unwrap();
 
-    assert_eq!(cache.schema_version().unwrap(), 5);
+    assert_eq!(cache.schema_version().unwrap(), 6);
     let tables = cache.list_tables().unwrap();
     assert_eq!(
         tables,
@@ -61,7 +61,7 @@ fn open_creates_schema_and_is_idempotent() {
 
     // Re-opening runs migrations again and must stay at the current schema version.
     let cache2 = Cache::open(&path).unwrap();
-    assert_eq!(cache2.schema_version().unwrap(), 5);
+    assert_eq!(cache2.schema_version().unwrap(), 6);
 }
 
 // r[verify cache.schema.migrations-on-open]
@@ -431,17 +431,26 @@ fn round_trip_all_fact_kinds() {
                 call_kind_hint: CallKindHint::Property,
                 args: vec![
                     CallArgRecord {
-                        ordinal: 0,
+                        node_ordinal: 0,
+                        parent_node_ordinal: None,
+                        position_in_parent: 0,
+                        key_name: None,
                         kind: CallArgKind::String,
                         literal_value: Some("user:delete".into()),
                     },
                     CallArgRecord {
-                        ordinal: 1,
+                        node_ordinal: 1,
+                        parent_node_ordinal: None,
+                        position_in_parent: 1,
+                        key_name: None,
                         kind: CallArgKind::Identifier,
                         literal_value: Some("user".into()),
                     },
                     CallArgRecord {
-                        ordinal: 2,
+                        node_ordinal: 2,
+                        parent_node_ordinal: None,
+                        position_in_parent: 2,
+                        key_name: None,
                         kind: CallArgKind::Other,
                         literal_value: None,
                     },

@@ -881,6 +881,65 @@ fn newly_required_permission_is_surfaced_against_main_baseline() {
     assert_eq!(field_str(row, "perm"), "admin");
 }
 
+// r[verify analysis.facts.call-sites]
+#[test]
+fn nested_call_args_are_traversable_through_children() {
+    // Pins the `CallArg.children` edge shape: the ghg
+    // `assertHasAccess(ctx, { allowList: [PermissionType.X] })` pattern is
+    // reachable two `children` hops deep, with `keyName` and `member`-kind
+    // values intact.
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/a.ts",
+        "enum PermissionType { ViewFootprint }\n\
+         function handle(context: any) {\n\
+           assertHasAccess(context, {\n\
+             allowList: [PermissionType.ViewFootprint],\n\
+           });\n\
+         }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                callSites {
+                    method: methodName @output
+                    args {
+                        topOrdinal: ordinal @output
+                        topKind: kind @output
+                        children {
+                            optKey: keyName @output
+                            children {
+                                elemIdx: ordinal @output
+                                elemKind: kind @output
+                                perm: literalValue @output
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+
+    let row = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "method") == "assertHasAccess"
+                && field_str(r, "optKey") == "allowList"
+                && field_str(r, "elemKind") == "member"
+        })
+        .expect("expected to reach PermissionType.ViewFootprint two hops down");
+    assert_eq!(field_int(row, "topOrdinal"), 1);
+    assert_eq!(field_str(row, "topKind"), "object");
+    assert_eq!(field_int(row, "elemIdx"), 0);
+    assert_eq!(field_str(row, "perm"), "PermissionType.ViewFootprint");
+}
+
 // r[verify callgraph.resolver.tsconfig-paths]
 #[test]
 fn tsconfig_paths_do_not_map_unrelated_bare_specifiers() {

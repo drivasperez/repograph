@@ -20,12 +20,14 @@ mod backend;
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
 // r[impl cache.schema.version-table]
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// Binary-format version of a `Facts` entry. Bumping this forces cached rows to be
 /// re-parsed because the analyzer row's `facts_format_version` will no longer match.
-/// v2 adds `imports.default_local` and `imports.namespace_local`.
-pub const FACTS_FORMAT_VERSION: i64 = 2;
+/// v2 adds `imports.default_local` / `imports.namespace_local`.
+/// v3 replaces the flat `call_site_args` layout with a tree (parent pointer +
+/// `key_name` + extended `kind` vocabulary).
+pub const FACTS_FORMAT_VERSION: i64 = 3;
 
 /// Errors emitted by the cache layer.
 // r[impl arch.errors.typed]

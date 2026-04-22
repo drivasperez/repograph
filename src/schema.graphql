@@ -242,15 +242,36 @@ type CallSite {
     resolvedToMethod: Method
 }
 
-# One positional argument on a call site.
+# One node in a call's argument expression tree.
+#
+# `CallSite.args` yields top-level positional arguments (`parent` is null). Nested
+# structure — object-property values, array elements — is reached via the
+# `children` edge, which can be followed to arbitrary depth. Combined with
+# `@recurse`, this exposes options-bag shapes like
+# `assertHasAccess(ctx, { allowList: [PermissionType.X] })` all the way down to
+# the enum-value text.
 type CallArg {
-    # 0-based position within the call's argument list.
+    # Position among siblings: 0-based positional arg at the top level; array
+    # element index inside an `array` parent; object-property source-order index
+    # inside an `object` parent.
     ordinal: Int!
-    # "string" | "number" | "boolean" | "null" | "identifier" | "other"
+    # Non-null when this node is the value of an object property — the property
+    # key's source text. Computed keys (`{ [expr]: value }`) and spread nodes
+    # leave this null.
+    keyName: String
+    # "string" | "number" | "boolean" | "null" | "identifier" | "member" |
+    # "object" | "array" | "spread" | "other"
     kind: String!
-    # For kind in {string, number, boolean, null}: the canonical literal text.
-    # For kind = "identifier": the identifier's name.
-    # For kind = "other": null.
+    # For literal/identifier/member/spread-of-identifier kinds: the canonical
+    # text form (literal value, identifier name, rendered member chain such as
+    # "PermissionType.ViewFootprint"). Null for container kinds ("object",
+    # "array") and for unrenderable "other" nodes.
     literalValue: String
+    # Parent node in the argument tree. Null for top-level positional arguments.
+    parent: CallArg
+    # Sub-nodes: object-property values (with `keyName` set) and array elements.
+    # Empty for leaves. Chase recursively with `@recurse` to reach arbitrary
+    # nesting depth.
+    children: [CallArg!]!
     callSite: CallSite!
 }

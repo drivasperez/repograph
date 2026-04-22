@@ -394,6 +394,116 @@ class Service {
 
 // r[verify analysis.facts.call-sites]
 #[test]
+fn call_site_args_expose_nested_object_and_array_structure() {
+    use repograph::analysis::CallArgKind;
+
+    // Shape matches the ghg `assertHasAccess(context, { allowList: [PermissionType.X] })`
+    // idiom. We want to recover PermissionType.X even though it lives inside
+    // an array inside an object inside the second positional argument.
+    let src = r#"
+enum PermissionType { ViewFootprint, EditFootprint }
+function handle(context: any) {
+    assertHasAccess(context, {
+        allowList: [PermissionType.ViewFootprint, PermissionType.EditFootprint],
+        allowAnyObject: false,
+    });
+}
+"#;
+    let f = facts("assert.ts", src);
+    let call = f
+        .call_sites
+        .iter()
+        .find(|cs| cs.method_name == "assertHasAccess")
+        .expect("assertHasAccess call missing");
+
+    let top: Vec<_> = call.top_level_args().collect();
+    assert_eq!(top.len(), 2, "two positional args");
+    assert_eq!(top[0].kind, CallArgKind::Identifier);
+    assert_eq!(top[0].literal_value.as_deref(), Some("context"));
+    assert_eq!(top[1].kind, CallArgKind::Object);
+
+    // The options object has two properties.
+    let options: Vec<_> = call.children_of(top[1].node_ordinal).collect();
+    assert_eq!(options.len(), 2);
+
+    let allow_list = options
+        .iter()
+        .find(|n| n.key_name.as_deref() == Some("allowList"))
+        .expect("allowList property missing");
+    assert_eq!(allow_list.kind, CallArgKind::Array);
+
+    let allow_any = options
+        .iter()
+        .find(|n| n.key_name.as_deref() == Some("allowAnyObject"))
+        .expect("allowAnyObject property missing");
+    assert_eq!(allow_any.kind, CallArgKind::Boolean);
+    assert_eq!(allow_any.literal_value.as_deref(), Some("false"));
+
+    // The array elements are rendered as member-chain text.
+    let perms: Vec<_> = call.children_of(allow_list.node_ordinal).collect();
+    assert_eq!(perms.len(), 2);
+    assert!(perms
+        .iter()
+        .all(|p| matches!(p.kind, CallArgKind::Member)));
+    let names: Vec<_> = perms
+        .iter()
+        .filter_map(|p| p.literal_value.as_deref())
+        .collect();
+    assert!(names.contains(&"PermissionType.ViewFootprint"));
+    assert!(names.contains(&"PermissionType.EditFootprint"));
+}
+
+// r[verify analysis.facts.call-sites]
+#[test]
+fn call_site_args_walk_arbitrarily_deep() {
+    use repograph::analysis::CallArgKind;
+
+    // Nested object / array / object chain. Depth > 3 to prove the walker
+    // isn't capped at a shallow bound.
+    let src = r#"
+function handle() {
+    deepCall({
+        outer: {
+            middle: [
+                { inner: [PermissionType.A] },
+            ],
+        },
+    });
+}
+"#;
+    let f = facts("deep.ts", src);
+    let call = f
+        .call_sites
+        .iter()
+        .find(|cs| cs.method_name == "deepCall")
+        .expect("deepCall missing");
+
+    // Dig: top-level arg (object) → outer (object) → middle (array) →
+    // element 0 (object) → inner (array) → element 0 (member).
+    let top: Vec<_> = call.top_level_args().collect();
+    let outer = call
+        .children_of(top[0].node_ordinal)
+        .find(|n| n.key_name.as_deref() == Some("outer"))
+        .unwrap();
+    let middle = call
+        .children_of(outer.node_ordinal)
+        .find(|n| n.key_name.as_deref() == Some("middle"))
+        .unwrap();
+    assert_eq!(middle.kind, CallArgKind::Array);
+    let mid_obj = call.children_of(middle.node_ordinal).next().unwrap();
+    assert_eq!(mid_obj.kind, CallArgKind::Object);
+    let inner = call
+        .children_of(mid_obj.node_ordinal)
+        .find(|n| n.key_name.as_deref() == Some("inner"))
+        .unwrap();
+    assert_eq!(inner.kind, CallArgKind::Array);
+    let leaf = call.children_of(inner.node_ordinal).next().unwrap();
+    assert_eq!(leaf.kind, CallArgKind::Member);
+    assert_eq!(leaf.literal_value.as_deref(), Some("PermissionType.A"));
+}
+
+// r[verify analysis.facts.call-sites]
+#[test]
 fn call_site_args_capture_literals_and_identifiers() {
     use repograph::analysis::CallArgKind;
 
@@ -411,16 +521,24 @@ function top(user: string) {
         .iter()
         .find(|cs| cs.method_name == "check")
         .expect("permissions.check missing");
-    assert_eq!(check.args.len(), 3);
+    let check_top: Vec<_> = check.top_level_args().collect();
+    assert_eq!(check_top.len(), 3);
     // arg 0: string literal
-    assert_eq!(check.args[0].kind, CallArgKind::String);
-    assert_eq!(check.args[0].literal_value.as_deref(), Some("user:delete"));
+    assert_eq!(check_top[0].kind, CallArgKind::String);
+    assert_eq!(check_top[0].literal_value.as_deref(), Some("user:delete"));
     // arg 1: identifier reference
-    assert_eq!(check.args[1].kind, CallArgKind::Identifier);
-    assert_eq!(check.args[1].literal_value.as_deref(), Some("user"));
-    // arg 2: object literal -> Other
-    assert_eq!(check.args[2].kind, CallArgKind::Other);
-    assert!(check.args[2].literal_value.is_none());
+    assert_eq!(check_top[1].kind, CallArgKind::Identifier);
+    assert_eq!(check_top[1].literal_value.as_deref(), Some("user"));
+    // arg 2: object literal -> Object container, with a child `strict: true`.
+    assert_eq!(check_top[2].kind, CallArgKind::Object);
+    assert!(check_top[2].literal_value.is_none());
+    let strict = check
+        .children_of(check_top[2].node_ordinal)
+        .next()
+        .expect("object should have a strict property");
+    assert_eq!(strict.key_name.as_deref(), Some("strict"));
+    assert_eq!(strict.kind, CallArgKind::Boolean);
+    assert_eq!(strict.literal_value.as_deref(), Some("true"));
 
     // Template literal with no interpolation is captured as a string.
     let enabled = f
@@ -428,14 +546,15 @@ function top(user: string) {
         .iter()
         .find(|cs| cs.method_name == "enabled")
         .expect("featureFlags.enabled missing");
-    assert_eq!(enabled.args.len(), 1);
-    assert_eq!(enabled.args[0].kind, CallArgKind::String);
+    let enabled_top: Vec<_> = enabled.top_level_args().collect();
+    assert_eq!(enabled_top.len(), 1);
+    assert_eq!(enabled_top[0].kind, CallArgKind::String);
     assert_eq!(
-        enabled.args[0].literal_value.as_deref(),
+        enabled_top[0].literal_value.as_deref(),
         Some("experiment:alpha")
     );
 
-    // The zero-arg call has an empty args vec.
+    // The zero-arg call has no args at all.
     let noargs = f
         .call_sites
         .iter()

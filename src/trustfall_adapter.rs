@@ -1680,6 +1680,8 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
             }
 
             // ---- CallSite.args ----
+            // Yields top-level positional args only (parent_node_ordinal = None).
+            // Traverse `CallArg.children` to recurse into object / array structure.
             ("CallSite", "args") => resolve_neighbors_with(contexts, |v| match v {
                 Vertex::CallSite {
                     rev,
@@ -1694,6 +1696,7 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                     let args: Vec<Vertex> = record
                         .args
                         .iter()
+                        .filter(|a| a.parent_node_ordinal.is_none())
                         .cloned()
                         .map(|a| Vertex::CallArg {
                             rev: rev.clone(),
@@ -1705,6 +1708,71 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                         .collect();
                     Box::new(args.into_iter()) as VertexIterator<'a, _>
                 }
+                _ => Box::new(std::iter::empty()),
+            }),
+
+            // ---- CallArg.children / CallArg.parent ----
+            ("CallArg", "children") => resolve_neighbors_with(contexts, |v| match v {
+                Vertex::CallArg {
+                    rev,
+                    file,
+                    call_site,
+                    call_site_ordinal,
+                    arg,
+                } => {
+                    let parent_ordinal = arg.node_ordinal;
+                    let rev = rev.clone();
+                    let file = file.clone();
+                    let cs = call_site.clone();
+                    let cso = *call_site_ordinal;
+                    let mut kids: Vec<CallArgRecord> = call_site
+                        .args
+                        .iter()
+                        .filter(|r| r.parent_node_ordinal == Some(parent_ordinal))
+                        .cloned()
+                        .collect();
+                    kids.sort_by_key(|r| r.position_in_parent);
+                    let out: Vec<Vertex> = kids
+                        .into_iter()
+                        .map(|r| Vertex::CallArg {
+                            rev: rev.clone(),
+                            file: file.clone(),
+                            call_site: cs.clone(),
+                            call_site_ordinal: cso,
+                            arg: Arc::new(r),
+                        })
+                        .collect();
+                    Box::new(out.into_iter()) as VertexIterator<'a, _>
+                }
+                _ => Box::new(std::iter::empty()),
+            }),
+            ("CallArg", "parent") => resolve_neighbors_with(contexts, |v| match v {
+                Vertex::CallArg {
+                    rev,
+                    file,
+                    call_site,
+                    call_site_ordinal,
+                    arg,
+                } => match arg.parent_node_ordinal {
+                    Some(parent_ord) => {
+                        let parent = call_site
+                            .args
+                            .iter()
+                            .find(|r| r.node_ordinal == parent_ord)
+                            .cloned();
+                        match parent {
+                            Some(p) => Box::new(std::iter::once(Vertex::CallArg {
+                                rev: rev.clone(),
+                                file: file.clone(),
+                                call_site: call_site.clone(),
+                                call_site_ordinal: *call_site_ordinal,
+                                arg: Arc::new(p),
+                            })) as VertexIterator<'a, _>,
+                            None => Box::new(std::iter::empty()),
+                        }
+                    }
+                    None => Box::new(std::iter::empty()),
+                },
                 _ => Box::new(std::iter::empty()),
             }),
 
@@ -2531,7 +2599,11 @@ fn call_site_property(record: &CallSiteRecord, p: &str) -> FieldValue {
 
 fn call_arg_property(arg: &CallArgRecord, p: &str) -> FieldValue {
     match p {
-        "ordinal" => FieldValue::Int64(arg.ordinal as i64),
+        "ordinal" => FieldValue::Int64(arg.position_in_parent as i64),
+        "keyName" => match &arg.key_name {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
         "kind" => FieldValue::String(
             match arg.kind {
                 CallArgKind::String => "string",
@@ -2539,6 +2611,10 @@ fn call_arg_property(arg: &CallArgRecord, p: &str) -> FieldValue {
                 CallArgKind::Boolean => "boolean",
                 CallArgKind::Null => "null",
                 CallArgKind::Identifier => "identifier",
+                CallArgKind::Member => "member",
+                CallArgKind::Object => "object",
+                CallArgKind::Array => "array",
+                CallArgKind::Spread => "spread",
                 CallArgKind::Other => "other",
             }
             .into(),

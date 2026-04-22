@@ -73,6 +73,7 @@ pub(super) fn apply_migrations(conn: &Connection) -> Result<(), CacheError> {
             2 => migration_0003_normalized_facts(&tx)?,
             3 => migration_0004_call_site_arg_literal(&tx)?,
             4 => migration_0005_import_default_namespace_locals(&tx)?,
+            5 => migration_0006_call_arg_tree(&tx)?,
             other => unreachable!("no migration to reach version {other}"),
         }
         tx.execute("UPDATE _schema_version SET version = ?1", [step + 1])?;
@@ -429,6 +430,33 @@ fn migration_0005_import_default_namespace_locals(
     Ok(())
 }
 
+// r[impl analysis.facts.call-sites]
+//
+// Replaces the flat `call_site_args` layout with a parent-pointer tree so nested
+// object / array arguments are recoverable. Paired with `FACTS_FORMAT_VERSION = 3`
+// — old v2 rows belong to a stale analyzer id and will never be consulted; dropping
+// the table is cheaper than ALTER + backfill.
+fn migration_0006_call_arg_tree(tx: &Transaction<'_>) -> Result<(), CacheError> {
+    tx.execute_batch(
+        r#"
+        DROP TABLE IF EXISTS call_site_args;
+        CREATE TABLE call_site_args (
+            blob_sha BLOB NOT NULL,
+            analyzer_id INTEGER NOT NULL,
+            call_site_ordinal INTEGER NOT NULL,
+            node_ordinal INTEGER NOT NULL,
+            parent_node_ordinal INTEGER,
+            position_in_parent INTEGER NOT NULL,
+            key_name TEXT,
+            kind TEXT NOT NULL,
+            literal_value TEXT,
+            PRIMARY KEY (blob_sha, analyzer_id, call_site_ordinal, node_ordinal)
+        );
+        "#,
+    )?;
+    Ok(())
+}
+
 /// Write `facts` (or just the parse-error stamp) fanned out across every normalized fact
 /// table. Caller must hold a transaction around this call so the rows land atomically.
 // r[impl cache.facts.normalized]
@@ -680,12 +708,15 @@ pub(super) fn write_facts_row(
         )?;
         for arg in &call.args {
             conn.execute(
-                "INSERT INTO call_site_args (blob_sha, analyzer_id, call_site_ordinal, ordinal, kind, literal_value) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO call_site_args (blob_sha, analyzer_id, call_site_ordinal, node_ordinal, parent_node_ordinal, position_in_parent, key_name, kind, literal_value) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     blob_sha,
                     analyzer_id,
                     i as i64,
-                    arg.ordinal as i64,
+                    arg.node_ordinal as i64,
+                    arg.parent_node_ordinal.map(|v| v as i64),
+                    arg.position_in_parent as i64,
+                    arg.key_name,
                     call_arg_kind_to_text(arg.kind),
                     arg.literal_value,
                 ],
@@ -1194,9 +1225,11 @@ fn fill_call_sites(
         }
     }
     // Second query: hydrate args into the call sites we just created. The
-    // (blob_sha, call_site_ordinal) pair orders us back to the right parent.
+    // (blob_sha, call_site_ordinal, node_ordinal) triple orders us back to the
+    // right parent in DFS-insertion order, which is what `walk_argument`
+    // produces.
     let sql = format!(
-        "SELECT blob_sha, call_site_ordinal, ordinal, kind, literal_value FROM call_site_args WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, call_site_ordinal, ordinal",
+        "SELECT blob_sha, call_site_ordinal, node_ordinal, parent_node_ordinal, position_in_parent, key_name, kind, literal_value FROM call_site_args WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, call_site_ordinal, node_ordinal",
         placeholders(blobs.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1208,9 +1241,14 @@ fn fill_call_sites(
             && let Some(cs) = facts.call_sites.get_mut(cs_ord)
         {
             cs.args.push(CallArgRecord {
-                ordinal: row.get::<_, i64>(2)? as u32,
-                kind: call_arg_kind_from_text(row.get::<_, String>(3)?.as_str()),
-                literal_value: row.get::<_, Option<String>>(4)?,
+                node_ordinal: row.get::<_, i64>(2)? as u32,
+                parent_node_ordinal: row
+                    .get::<_, Option<i64>>(3)?
+                    .map(|v| v as u32),
+                position_in_parent: row.get::<_, i64>(4)? as u32,
+                key_name: row.get::<_, Option<String>>(5)?,
+                kind: call_arg_kind_from_text(row.get::<_, String>(6)?.as_str()),
+                literal_value: row.get::<_, Option<String>>(7)?,
             });
         }
     }
@@ -1244,14 +1282,17 @@ fn read_call_sites(
     let mut out: Vec<CallSiteRecord> = Vec::with_capacity(base.len());
     for (cs_ord, mut cs) in base {
         let mut astmt = conn.prepare(
-            "SELECT ordinal, kind, literal_value FROM call_site_args WHERE blob_sha = ?1 AND analyzer_id = ?2 AND call_site_ordinal = ?3 ORDER BY ordinal",
+            "SELECT node_ordinal, parent_node_ordinal, position_in_parent, key_name, kind, literal_value FROM call_site_args WHERE blob_sha = ?1 AND analyzer_id = ?2 AND call_site_ordinal = ?3 ORDER BY node_ordinal",
         )?;
         let args: Vec<CallArgRecord> = astmt
             .query_map(params![blob_sha, analyzer_id, cs_ord], |r| {
                 Ok(CallArgRecord {
-                    ordinal: r.get::<_, i64>(0)? as u32,
-                    kind: call_arg_kind_from_text(r.get::<_, String>(1)?.as_str()),
-                    literal_value: r.get::<_, Option<String>>(2)?,
+                    node_ordinal: r.get::<_, i64>(0)? as u32,
+                    parent_node_ordinal: r.get::<_, Option<i64>>(1)?.map(|v| v as u32),
+                    position_in_parent: r.get::<_, i64>(2)? as u32,
+                    key_name: r.get::<_, Option<String>>(3)?,
+                    kind: call_arg_kind_from_text(r.get::<_, String>(4)?.as_str()),
+                    literal_value: r.get::<_, Option<String>>(5)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1268,6 +1309,10 @@ fn call_arg_kind_to_text(kind: CallArgKind) -> &'static str {
         CallArgKind::Boolean => "boolean",
         CallArgKind::Null => "null",
         CallArgKind::Identifier => "identifier",
+        CallArgKind::Member => "member",
+        CallArgKind::Object => "object",
+        CallArgKind::Array => "array",
+        CallArgKind::Spread => "spread",
         CallArgKind::Other => "other",
     }
 }
@@ -1279,6 +1324,10 @@ fn call_arg_kind_from_text(s: &str) -> CallArgKind {
         "boolean" => CallArgKind::Boolean,
         "null" => CallArgKind::Null,
         "identifier" => CallArgKind::Identifier,
+        "member" => CallArgKind::Member,
+        "object" => CallArgKind::Object,
+        "array" => CallArgKind::Array,
+        "spread" => CallArgKind::Spread,
         _ => CallArgKind::Other,
     }
 }

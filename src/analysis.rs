@@ -74,23 +74,62 @@ pub struct CallSiteRecord {
     pub column: u32,
     /// Coarse shape hint — `simple`, `property`, `new`, `super`.
     pub call_kind_hint: CallKindHint,
-    /// Positional arguments to the call. Literals (string, number, boolean, null) keep
-    /// their value in `literal_value`; identifier references keep their name; more
-    /// complex shapes (object / array / nested call / template with interpolation)
-    /// drop through to [`CallArgKind::Other`] with a null literal. Spread arguments
-    /// are emitted as `Other`. Enables keyed-call queries — permission checks,
-    /// feature flags, logger tags — without a second parser pass.
+    /// Flat, DFS-ordered tree of argument nodes. Top-level positional args have
+    /// `parent_node_ordinal: None`; object properties and array elements point
+    /// back at their parent container. Enables keyed-call queries — permission
+    /// checks, feature flags, logger tags — including nested shapes like
+    /// `assertHasAccess(ctx, { allowList: [PermissionType.X] })`.
     pub args: Vec<CallArgRecord>,
 }
 
-/// One positional argument on a [`CallSiteRecord`].
+impl CallSiteRecord {
+    /// Iterate the top-level positional arguments in source order. Equivalent
+    /// to `args.iter().filter(|a| a.parent_node_ordinal.is_none())` sorted by
+    /// `position_in_parent` (the extractor already emits them in order).
+    pub fn top_level_args(&self) -> impl Iterator<Item = &CallArgRecord> {
+        self.args
+            .iter()
+            .filter(|a| a.parent_node_ordinal.is_none())
+    }
+
+    /// Direct children of a given parent node (object properties, array
+    /// elements), in source order.
+    pub fn children_of(&self, parent: u32) -> impl Iterator<Item = &CallArgRecord> {
+        self.args
+            .iter()
+            .filter(move |a| a.parent_node_ordinal == Some(parent))
+    }
+}
+
+/// One node in a call's argument expression tree.
+///
+/// The extractor emits one record per AST node it walks into on the argument side.
+/// Top-level positional arguments have `parent_node_ordinal: None`; their children
+/// (object-property values, array elements) point back via `parent_node_ordinal`.
+/// Nodes are stored in depth-first-visit order, so `node_ordinal` doubles as a
+/// sibling-disambiguator inside a single call-site.
+///
+/// The recursion bottoms out at [`CallArgKind::Other`] for shapes the extractor
+/// doesn't descend into (nested calls, conditionals, templates with
+/// interpolation, function expressions), and at the 64-deep walker safety cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallArgRecord {
-    /// 0-based position within the call's argument list.
-    pub ordinal: u32,
+    /// Depth-first index within the enclosing call-site. Acts as the PK tiebreaker
+    /// for children with the same `position_in_parent` across sibling trees.
+    pub node_ordinal: u32,
+    /// `None` for top-level positional args; otherwise the `node_ordinal` of the
+    /// parent object/array node.
+    pub parent_node_ordinal: Option<u32>,
+    /// Position among siblings: array element index, object-property source-order
+    /// index, or positional argument ordinal at the top level.
+    pub position_in_parent: u32,
+    /// Non-`None` when the parent is an object and this node is the property value.
+    /// Computed keys (`{ [expr]: value }`) and spread nodes leave this as `None`.
+    pub key_name: Option<String>,
     pub kind: CallArgKind,
-    /// For literal/identifier kinds, the canonical string form (the literal's text,
-    /// or the identifier's name). Null for [`CallArgKind::Other`].
+    /// For literal/identifier/member kinds, the canonical string form (literal
+    /// text, identifier name, or rendered member chain). `None` for container
+    /// kinds (`Object`, `Array`), `Spread` without a simple target, and `Other`.
     pub literal_value: Option<String>,
 }
 
@@ -106,7 +145,22 @@ pub enum CallArgKind {
     Null,
     /// Bare identifier reference (e.g. `someVar`). `literal_value` is the name.
     Identifier,
-    /// Anything else — object/array/call/template-with-interpolation/spread/etc.
+    /// Static member access rendered as dot-text (`PermissionType.ViewFootprint`,
+    /// `config.db.url`). Emitted when a call arg or a sub-node of one resolves to
+    /// a chain of static property accesses with no intervening call/index/etc.
+    Member,
+    /// Object expression. `literal_value` is `None`; the properties are children
+    /// with `key_name` set.
+    Object,
+    /// Array expression. `literal_value` is `None`; the elements are children
+    /// indexed by `position_in_parent`.
+    Array,
+    /// Spread (`...foo` in arg/array/object position). `literal_value` is the
+    /// identifier name if the spread target is a bare identifier, `None`
+    /// otherwise. Spread nodes do not themselves have children.
+    Spread,
+    /// Anything else — nested calls, conditionals, templates with interpolation,
+    /// function expressions, TS cast expressions, and so on.
     Other,
 }
 
@@ -1310,49 +1364,236 @@ mod extract {
             }
         }
 
-        /// Walk a call's argument list, classifying each position into a
-        /// [`CallArgRecord`]. Spread elements and anything that isn't a bare literal
-        /// or identifier are recorded as [`CallArgKind::Other`] with a null value —
-        /// we still emit a row so `args.length` stays meaningful.
-        fn extract_call_args<'a>(
+        /// Safety cap for the recursive arg walker. Far above any realistic options
+        /// bag; deeper structure degrades to [`CallArgKind::Other`] with no children
+        /// rather than growing the stack.
+        const MAX_ARG_DEPTH: usize = 64;
+
+        /// Walk a call's argument list into a flat, DFS-ordered tree of records.
+        /// Top-level positional arguments have `parent_node_ordinal = None`;
+        /// everything else points back at its enclosing object / array node.
+        pub(super) fn extract_call_args<'a>(
             args: &oxc_allocator::Vec<'a, Argument<'a>>,
         ) -> Vec<CallArgRecord> {
-            let mut out = Vec::with_capacity(args.len());
+            let mut out: Vec<CallArgRecord> = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
-                let ordinal = i as u32;
-                let (kind, literal_value) = match arg {
-                    Argument::SpreadElement(_) => (CallArgKind::Other, None),
-                    other => match other.as_expression() {
-                        Some(Expression::StringLiteral(s)) => {
-                            (CallArgKind::String, Some(s.value.to_string()))
-                        }
-                        Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => (
-                            CallArgKind::String,
-                            t.quasis.first().map(|q| q.value.raw.to_string()),
-                        ),
-                        Some(Expression::NumericLiteral(n)) => {
-                            (CallArgKind::Number, Some(n.raw.map(|r| r.to_string()).unwrap_or_else(|| n.value.to_string())))
-                        }
-                        Some(Expression::BooleanLiteral(b)) => (
-                            CallArgKind::Boolean,
-                            Some(if b.value { "true" } else { "false" }.into()),
-                        ),
-                        Some(Expression::NullLiteral(_)) => {
-                            (CallArgKind::Null, Some("null".into()))
-                        }
-                        Some(Expression::Identifier(id)) => {
-                            (CallArgKind::Identifier, Some(id.name.to_string()))
-                        }
-                        _ => (CallArgKind::Other, None),
-                    },
-                };
-                out.push(CallArgRecord {
-                    ordinal,
-                    kind,
-                    literal_value,
-                });
+                walk_argument(arg, None, i as u32, None, &mut out, 0);
             }
             out
+        }
+
+        fn walk_argument<'a>(
+            arg: &Argument<'a>,
+            parent: Option<u32>,
+            position: u32,
+            key: Option<String>,
+            out: &mut Vec<CallArgRecord>,
+            depth: usize,
+        ) {
+            match arg {
+                Argument::SpreadElement(s) => {
+                    let target_name = match &s.argument {
+                        Expression::Identifier(id) => Some(id.name.to_string()),
+                        _ => None,
+                    };
+                    push_leaf(out, parent, position, key, CallArgKind::Spread, target_name);
+                }
+                other => match other.as_expression() {
+                    Some(expr) => walk_arg_expression(expr, parent, position, key, out, depth),
+                    None => push_leaf(out, parent, position, key, CallArgKind::Other, None),
+                },
+            }
+        }
+
+        fn walk_arg_expression<'a>(
+            expr: &Expression<'a>,
+            parent: Option<u32>,
+            position: u32,
+            key: Option<String>,
+            out: &mut Vec<CallArgRecord>,
+            depth: usize,
+        ) {
+            if depth > MAX_ARG_DEPTH {
+                push_leaf(out, parent, position, key, CallArgKind::Other, None);
+                return;
+            }
+            match expr {
+                Expression::StringLiteral(s) => {
+                    push_leaf(out, parent, position, key, CallArgKind::String, Some(s.value.to_string()));
+                }
+                Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+                    push_leaf(
+                        out,
+                        parent,
+                        position,
+                        key,
+                        CallArgKind::String,
+                        t.quasis.first().map(|q| q.value.raw.to_string()),
+                    );
+                }
+                Expression::NumericLiteral(n) => {
+                    let value = n.raw.map(|r| r.to_string()).unwrap_or_else(|| n.value.to_string());
+                    push_leaf(out, parent, position, key, CallArgKind::Number, Some(value));
+                }
+                Expression::BooleanLiteral(b) => {
+                    push_leaf(
+                        out,
+                        parent,
+                        position,
+                        key,
+                        CallArgKind::Boolean,
+                        Some(if b.value { "true" } else { "false" }.into()),
+                    );
+                }
+                Expression::NullLiteral(_) => {
+                    push_leaf(out, parent, position, key, CallArgKind::Null, Some("null".into()));
+                }
+                Expression::Identifier(id) => {
+                    push_leaf(out, parent, position, key, CallArgKind::Identifier, Some(id.name.to_string()));
+                }
+                Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_) => {
+                    let rendered = render_member_chain(expr);
+                    let (kind, value) = match rendered {
+                        Some(text) => (CallArgKind::Member, Some(text)),
+                        None => (CallArgKind::Other, None),
+                    };
+                    push_leaf(out, parent, position, key, kind, value);
+                }
+                Expression::ObjectExpression(obj) => {
+                    let node_idx = push_container(out, parent, position, key, CallArgKind::Object);
+                    for (i, prop) in obj.properties.iter().enumerate() {
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                let prop_key = property_key_name_for_arg(&p.key);
+                                walk_arg_expression(
+                                    &p.value,
+                                    Some(node_idx),
+                                    i as u32,
+                                    prop_key,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                            ObjectPropertyKind::SpreadProperty(s) => {
+                                let target_name = match &s.argument {
+                                    Expression::Identifier(id) => Some(id.name.to_string()),
+                                    _ => None,
+                                };
+                                push_leaf(
+                                    out,
+                                    Some(node_idx),
+                                    i as u32,
+                                    None,
+                                    CallArgKind::Spread,
+                                    target_name,
+                                );
+                            }
+                        }
+                    }
+                }
+                Expression::ArrayExpression(arr) => {
+                    let node_idx = push_container(out, parent, position, key, CallArgKind::Array);
+                    for (i, elem) in arr.elements.iter().enumerate() {
+                        match elem {
+                            ArrayExpressionElement::SpreadElement(s) => {
+                                let target_name = match &s.argument {
+                                    Expression::Identifier(id) => Some(id.name.to_string()),
+                                    _ => None,
+                                };
+                                push_leaf(
+                                    out,
+                                    Some(node_idx),
+                                    i as u32,
+                                    None,
+                                    CallArgKind::Spread,
+                                    target_name,
+                                );
+                            }
+                            ArrayExpressionElement::Elision(_) => {
+                                push_leaf(out, Some(node_idx), i as u32, None, CallArgKind::Null, Some("null".into()));
+                            }
+                            _ => {
+                                if let Some(e) = elem.as_expression() {
+                                    walk_arg_expression(
+                                        e,
+                                        Some(node_idx),
+                                        i as u32,
+                                        None,
+                                        out,
+                                        depth + 1,
+                                    );
+                                } else {
+                                    push_leaf(out, Some(node_idx), i as u32, None, CallArgKind::Other, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                Expression::ParenthesizedExpression(p) => {
+                    walk_arg_expression(&p.expression, parent, position, key, out, depth);
+                }
+                Expression::TSAsExpression(e) => {
+                    walk_arg_expression(&e.expression, parent, position, key, out, depth);
+                }
+                Expression::TSSatisfiesExpression(e) => {
+                    walk_arg_expression(&e.expression, parent, position, key, out, depth);
+                }
+                Expression::TSNonNullExpression(e) => {
+                    walk_arg_expression(&e.expression, parent, position, key, out, depth);
+                }
+                _ => {
+                    push_leaf(out, parent, position, key, CallArgKind::Other, None);
+                }
+            }
+        }
+
+        fn push_leaf(
+            out: &mut Vec<CallArgRecord>,
+            parent: Option<u32>,
+            position: u32,
+            key: Option<String>,
+            kind: CallArgKind,
+            literal_value: Option<String>,
+        ) {
+            out.push(CallArgRecord {
+                node_ordinal: out.len() as u32,
+                parent_node_ordinal: parent,
+                position_in_parent: position,
+                key_name: key,
+                kind,
+                literal_value,
+            });
+        }
+
+        fn push_container(
+            out: &mut Vec<CallArgRecord>,
+            parent: Option<u32>,
+            position: u32,
+            key: Option<String>,
+            kind: CallArgKind,
+        ) -> u32 {
+            let idx = out.len() as u32;
+            out.push(CallArgRecord {
+                node_ordinal: idx,
+                parent_node_ordinal: parent,
+                position_in_parent: position,
+                key_name: key,
+                kind,
+                literal_value: None,
+            });
+            idx
+        }
+
+        /// Property-key extraction specific to arg-walking: shorthand `{ foo }`,
+        /// computed `{ [expr]: … }`, and private `{ #x }` all go through here.
+        fn property_key_name_for_arg<'a>(key: &PropertyKey<'a>) -> Option<String> {
+            match key {
+                PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                PropertyKey::PrivateIdentifier(id) => Some(format!("#{}", id.name)),
+                PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+                _ => None,
+            }
         }
 
         /// Render a chained member-access expression as dot-text — `this.permissions`,
