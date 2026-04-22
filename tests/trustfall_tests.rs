@@ -773,6 +773,114 @@ fn transitive_permission_key_is_surfaced_through_helper_chain() {
     );
 }
 
+// r[verify callgraph.schema.callable-call-edges]
+// Gain-direction permission-drift lint: HEAD gained a transitive
+// `permissions.check("X")` that main's same-named function didn't have. Pins
+// the shape of `query-perms-gained.sh` so a schema rename would fail loudly.
+#[test]
+fn newly_required_permission_is_surfaced_against_main_baseline() {
+    let mut f = FixtureRepo::new();
+    // main: helper is a pass-through with no permission check.
+    f.write(
+        "src/perms.ts",
+        "export const permissions = {\n\
+           check(_: string) { return true; }\n\
+         };\n",
+    );
+    f.write(
+        "src/helpers.ts",
+        "import { permissions as _p } from \"./perms\";\n\
+         export function verifyOwnership() { /* no check yet */ }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("main-baseline", "main: no permission gate");
+
+    // feature: helper now calls permissions.check("admin"). handler unchanged.
+    f.branch("feature");
+    f.write(
+        "src/helpers.ts",
+        "import { permissions } from \"./perms\";\n\
+         export function verifyOwnership() { permissions.check(\"admin\"); }\n",
+    );
+    f.commit("feature-tip", "feature: add admin permission gate in helper");
+
+    let model = model_for(&f);
+
+    // `run` doesn't thread variables, but `@filter` needs them. Drop down to
+    // `execute_query` directly.
+    let vars: BTreeMap<String, FieldValue> = [
+        ("recv".to_string(), FieldValue::String("permissions".into())),
+        ("m".to_string(), FieldValue::String("check".into())),
+        ("string".to_string(), FieldValue::String("string".into())),
+        ("zero".to_string(), FieldValue::Int64(0)),
+    ]
+    .into_iter()
+    .collect();
+    // Exactly the shape of query-perms-gained.sh (without the shell wrapper).
+    let rows = execute_query(
+        model.clone(),
+        r#"
+        query {
+            Head {
+                files {
+                    filePath: relativePath @output
+                    functionDecls {
+                        fn: name @output @tag(name: "f")
+                        transitiveCallees(maxDepth: 10) {
+                            outgoingCalls {
+                                receiverSyntax @filter(op: "=", value: ["$recv"])
+                                methodName @filter(op: "=", value: ["$m"])
+                                args {
+                                    ordinal @filter(op: "=", value: ["$zero"])
+                                    kind @filter(op: "=", value: ["$string"])
+                                    perm: literalValue @output @tag(name: "p")
+                                }
+                            }
+                        }
+                        file {
+                            atBranch(name: "main") {
+                                functionDecls
+                                    @fold @transform(op: "count")
+                                    @filter(op: "=", value: ["$zero"]) {
+                                    name @filter(op: "=", value: ["%f"])
+                                    transitiveCallees(maxDepth: 10) {
+                                        outgoingCalls {
+                                            receiverSyntax @filter(op: "=", value: ["$recv"])
+                                            methodName @filter(op: "=", value: ["$m"])
+                                            args {
+                                                ordinal @filter(op: "=", value: ["$zero"])
+                                                kind @filter(op: "=", value: ["$string"])
+                                                literalValue @filter(op: "=", value: ["%p"])
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+        vars,
+    )
+    .unwrap();
+
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected one gained-permission row for handle/admin; got {rows:?}"
+    );
+    let row = &rows[0];
+    assert_eq!(field_str(row, "filePath"), "src/handler.ts");
+    assert_eq!(field_str(row, "fn"), "handle");
+    assert_eq!(field_str(row, "perm"), "admin");
+}
+
 // r[verify callgraph.resolver.tsconfig-paths]
 #[test]
 fn tsconfig_paths_do_not_map_unrelated_bare_specifiers() {

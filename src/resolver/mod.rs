@@ -27,6 +27,7 @@
 //! `callgraph.resolver.cross-file`, `callgraph.resolver.re-export-following`.
 
 pub mod module_resolution;
+pub mod tsconfig;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use gix::ObjectId;
 
 use crate::analysis::{CallKindHint, CallSiteRecord, ExportKind, Facts};
 use module_resolution::ResolvedPath;
+use tsconfig::TsconfigPaths;
 
 /// Fine-grained classification of a call-site target.
 // r[impl callgraph.schema.callsite-enums]
@@ -364,6 +366,9 @@ pub struct CrossFileResolver {
     /// to report the target file path back to callers.
     path_by_blob: BTreeMap<ObjectId, String>,
     facts_fetcher: Arc<FactsFetcher>,
+    /// Optional `tsconfig.json` path mapping. When present, bare specifiers go
+    /// through the paths table before being classified as `External`.
+    tsconfig: Option<TsconfigPaths>,
     /// Memoizes the result of [`Self::find_exported`] keyed by `(blob, exported_name)`.
     // r[impl callgraph.resolver.re-export-following]
     export_memo: Mutex<HashMap<(ObjectId, String), Option<ExportResolution>>>,
@@ -401,6 +406,15 @@ impl CrossFileResolver {
         tree: BTreeMap<String, ObjectId>,
         facts_fetcher: Arc<FactsFetcher>,
     ) -> Self {
+        Self::with_tsconfig(commit_sha, tree, facts_fetcher, None)
+    }
+
+    pub fn with_tsconfig(
+        commit_sha: Vec<u8>,
+        tree: BTreeMap<String, ObjectId>,
+        facts_fetcher: Arc<FactsFetcher>,
+        tsconfig: Option<TsconfigPaths>,
+    ) -> Self {
         let path_by_blob: BTreeMap<ObjectId, String> = tree
             .iter()
             .map(|(path, blob)| (*blob, path.clone()))
@@ -410,10 +424,20 @@ impl CrossFileResolver {
             tree,
             path_by_blob,
             facts_fetcher,
+            tsconfig,
             export_memo: Mutex::new(HashMap::new()),
             file_memo: Mutex::new(HashMap::new()),
             facts_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_module_path(&self, specifier: &str, from_path: &str) -> ResolvedPath {
+        module_resolution::resolve_with_tsconfig(
+            specifier,
+            from_path,
+            &self.tree,
+            self.tsconfig.as_ref(),
+        )
     }
 
     fn fetch_facts(&self, blob: &ObjectId) -> Option<Arc<Facts>> {
@@ -601,32 +625,21 @@ impl CrossFileResolver {
                 }
                 // `import { Svc } from './s'; Svc.method()` — the import's local
                 // name is the class; look up the method in the target's class
-                // declaration.
+                // declaration. `resolve_import_method_call` itself classifies bare
+                // specifiers (that don't route through tsconfig paths) as
+                // `ExternalModule`, so a `Some(...)` result always terminates.
                 // r[impl callgraph.resolver.cross-file-class-methods]
                 if let Some(receiver) = &cs.receiver_syntax
                     && let Some(&(specifier, imported)) = named_imports.get(receiver.as_str())
-                {
-                    if let Some(resolved) = self.resolve_import_method_call(
+                    && let Some(resolved) = self.resolve_import_method_call(
                         cs,
                         specifier,
                         imported,
                         cs.method_name.as_str(),
                         from_path,
-                    ) {
-                        return resolved;
-                    }
-                    // Fall through: a named import whose target we couldn't tie to a
-                    // class + method is still classified as external if the
-                    // specifier is bare.
-                    if is_bare_specifier(specifier) {
-                        return ResolvedCall {
-                            site: cs.clone(),
-                            status: ResolutionStatus::ExternalModule,
-                            target: Some(ResolvedTarget::ExternalModule {
-                                specifier: specifier.to_string(),
-                            }),
-                        };
-                    }
+                    )
+                {
+                    return resolved;
                 }
                 unresolved(cs.clone())
             }
@@ -675,16 +688,11 @@ impl CrossFileResolver {
         imported: &str,
         from_path: &str,
     ) -> ResolvedCall {
-        if is_bare_specifier(specifier) {
-            return ResolvedCall {
-                site: cs.clone(),
-                status: ResolutionStatus::ExternalModule,
-                target: Some(ResolvedTarget::ExternalModule {
-                    specifier: specifier.to_string(),
-                }),
-            };
-        }
-        match module_resolution::resolve(specifier, from_path, &self.tree) {
+        // Route through the module resolver first so tsconfig paths mappings have a
+        // chance to turn an apparently-bare specifier (`@app/helpers`) into a tree
+        // path. Only fall back to `ExternalModule` when the resolver reports the
+        // specifier is genuinely not in-tree.
+        match self.resolve_module_path(specifier, from_path) {
             ResolvedPath::InTree { blob_sha, .. } => {
                 match self.find_exported(&blob_sha, imported) {
                     Some(export) => match cross_file_target(&export) {
@@ -698,7 +706,14 @@ impl CrossFileResolver {
                     None => unresolved(cs.clone()),
                 }
             }
-            ResolvedPath::External | ResolvedPath::Unresolved => unresolved(cs.clone()),
+            ResolvedPath::External => ResolvedCall {
+                site: cs.clone(),
+                status: ResolutionStatus::ExternalModule,
+                target: Some(ResolvedTarget::ExternalModule {
+                    specifier: specifier.to_string(),
+                }),
+            },
+            ResolvedPath::Unresolved => unresolved(cs.clone()),
         }
     }
 
@@ -716,19 +731,18 @@ impl CrossFileResolver {
         method_name: &str,
         from_path: &str,
     ) -> Option<ResolvedCall> {
-        if is_bare_specifier(specifier) {
-            return Some(ResolvedCall {
-                site: cs.clone(),
-                status: ResolutionStatus::ExternalModule,
-                target: Some(ResolvedTarget::ExternalModule {
-                    specifier: specifier.to_string(),
-                }),
-            });
-        }
-        let ResolvedPath::InTree { blob_sha, .. } =
-            module_resolution::resolve(specifier, from_path, &self.tree)
-        else {
-            return None;
+        let blob_sha = match self.resolve_module_path(specifier, from_path) {
+            ResolvedPath::InTree { blob_sha, .. } => blob_sha,
+            ResolvedPath::External => {
+                return Some(ResolvedCall {
+                    site: cs.clone(),
+                    status: ResolutionStatus::ExternalModule,
+                    target: Some(ResolvedTarget::ExternalModule {
+                        specifier: specifier.to_string(),
+                    }),
+                });
+            }
+            ResolvedPath::Unresolved => return None,
         };
         let export = self.find_exported(&blob_sha, imported_name)?;
         let CrossFileExportTarget::Class {
@@ -819,7 +833,7 @@ impl CrossFileResolver {
                         && let ResolvedPath::InTree {
                             blob_sha: next_blob,
                             ..
-                        } = module_resolution::resolve(source, &path, &self.tree)
+                        } = self.resolve_module_path(source, &path)
                         && let Some(next) =
                             self.find_exported_inner(&next_blob, &spec.local, visited)
                     {
@@ -834,7 +848,7 @@ impl CrossFileResolver {
                     if let ResolvedPath::InTree {
                         blob_sha: next_blob,
                         ..
-                    } = module_resolution::resolve(source, &path, &self.tree)
+                    } = self.resolve_module_path(source, &path)
                         && let Some(next) =
                             self.find_exported_inner(&next_blob, name, visited)
                     {

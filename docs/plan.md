@@ -89,15 +89,22 @@ follow-up items.
 following, and `FunctionDecl` / `Method` `outgoingCalls` / `incomingCalls` /
 `transitiveCallees(maxDepth)` / `transitiveCallers(maxDepth)` edges all shipped.
 Callers can now express the transitive permission-drift lint in the Trustfall schema
-(see `docs/queries.md` §L8). Deferred from this port:
+(see `docs/queries.md` §L8). The follow-up pass landed too:
 
-- Default and namespace imports (the analyzer captures `has_default: bool` /
-  `has_namespace: bool` but not the local binding name — extending `Import` to
-  carry `default_local` / `namespace_local` unblocks these).
-- Cross-file class-method resolution via property calls on imported classes.
-- `tsconfig.json` `paths` mapping in the module resolver.
+- Default imports (`import foo from './m'`) and namespace imports
+  (`import * as ns from './m'; ns.method()`) resolve cross-file through the target
+  blob's exports. `Import` facts now carry `default_local` / `namespace_local`
+  (schema v5 migration). Covered by `callgraph.resolver.default-import` /
+  `callgraph.resolver.namespace-import`.
+- Cross-file class-method resolution via property calls on imported classes
+  (`import { Svc } from './s'; Svc.check(…)`) and cross-file `new` all produce
+  `CrossFileMethod` targets. Covered by
+  `callgraph.resolver.cross-file-class-methods`.
+- `tsconfig.json` `compilerOptions.paths` with `*` wildcard, loaded from the
+  revision's tree root (JSONC-tolerant). Covered by
+  `callgraph.resolver.tsconfig-paths`. `extends` and project references remain
+  planned.
 
 See `docs/design-notes/transitive-callgraph-port.md` for the design brief that
-framed this work (the scope choices diverged in two places: we took the
-repograph-native path resolver over the tempdir + `oxc_resolver` option, and we
-restricted cross-file resolution to named imports only in v0.1).
+framed the initial pass; the follow-up parity pass closed the scope gap with
+callslice's resolver.

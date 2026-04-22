@@ -33,6 +33,8 @@ use std::collections::BTreeMap;
 
 use gix::ObjectId;
 
+use super::tsconfig::TsconfigPaths;
+
 /// Result of [`resolve`]: either a path in the revision's tree, an external (bare) module
 /// specifier, or a relative specifier we couldn't map to anything in the tree.
 // r[impl callgraph.resolver.module-following]
@@ -51,13 +53,37 @@ pub enum ResolvedPath {
     Unresolved,
 }
 
-/// Resolve a module specifier from `from_path` against `tree`.
+/// Resolve a module specifier from `from_path` against `tree`. Without a
+/// `tsconfig`, bare specifiers (`"react"`) are `External`; with one, they're
+/// first checked against `compilerOptions.paths`.
 pub fn resolve(
     specifier: &str,
     from_path: &str,
     tree: &BTreeMap<String, ObjectId>,
 ) -> ResolvedPath {
+    resolve_with_tsconfig(specifier, from_path, tree, None)
+}
+
+/// `resolve` with an optional tsconfig paths mapper. For bare specifiers, path
+/// mappings are tried (in tsconfig declaration order) before falling back to
+/// classifying as `External`.
+// r[impl callgraph.resolver.tsconfig-paths]
+pub fn resolve_with_tsconfig(
+    specifier: &str,
+    from_path: &str,
+    tree: &BTreeMap<String, ObjectId>,
+    tsconfig: Option<&TsconfigPaths>,
+) -> ResolvedPath {
     if !is_relative_specifier(specifier) {
+        if let Some(cfg) = tsconfig {
+            for candidate in cfg.map(specifier) {
+                if let ResolvedPath::InTree { path, blob_sha } =
+                    resolve_tree_path(&candidate, tree)
+                {
+                    return ResolvedPath::InTree { path, blob_sha };
+                }
+            }
+        }
         return ResolvedPath::External;
     }
     let base = parent_dir(from_path);
@@ -65,12 +91,20 @@ pub fn resolve(
         return ResolvedPath::Unresolved;
     };
 
+    resolve_tree_path(&raw, tree)
+}
+
+/// Given a tree-relative candidate path (already normalised — no `.`/`..`),
+/// return the matching entry with extension probing, JS→TS aliasing, and index
+/// fallback applied. Used by both the relative-specifier path and the tsconfig
+/// paths branch.
+fn resolve_tree_path(raw: &str, tree: &BTreeMap<String, ObjectId>) -> ResolvedPath {
     // Extension alias: `./mod.js` → prefer `./mod.ts` / `./mod.tsx`. This deliberately
     // runs BEFORE the exact-match lookup because TS projects often ship a compiled
     // `./mod.js` sibling next to `./mod.ts`, and for call-graph resolution we want the
     // source file (the one with the facts we can reason about), not the compiled
     // artifact.
-    if let Some(stem) = strip_known_ext(&raw) {
+    if let Some(stem) = strip_known_ext(raw) {
         for ext in [".ts", ".tsx"] {
             let candidate = format!("{stem}{ext}");
             if let Some(sha) = tree.get(&candidate) {
@@ -82,9 +116,9 @@ pub fn resolve(
         }
     }
 
-    if let Some(sha) = tree.get(&raw) {
+    if let Some(sha) = tree.get(raw) {
         return ResolvedPath::InTree {
-            path: raw,
+            path: raw.to_string(),
             blob_sha: *sha,
         };
     }

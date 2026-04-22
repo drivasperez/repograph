@@ -28,6 +28,7 @@ use crate::model::{
 };
 use crate::resolver::{
     CrossFileResolver, FactsFetcher, ResolutionStatus, ResolvedCall, ResolvedTarget,
+    tsconfig::TsconfigPaths,
 };
 
 /// The Trustfall schema SDL served by this library.
@@ -226,6 +227,7 @@ fn get_or_create_resolver(
     for row in &snap.files {
         tree.insert(row.path.clone(), row.blob_sha);
     }
+    let tsconfig = load_tsconfig(model, &tree);
     let path_by_blob: Arc<BTreeMap<ObjectId, String>> = Arc::new(
         tree.iter().map(|(p, b)| (*b, p.clone())).collect(),
     );
@@ -238,16 +240,34 @@ fn get_or_create_resolver(
             None => None,
         }
     });
-    let resolver = Arc::new(CrossFileResolver::new(
+    let resolver = Arc::new(CrossFileResolver::with_tsconfig(
         hex_to_bytes(rev_sha),
         tree,
         fetcher,
+        tsconfig,
     ));
     resolvers
         .lock()
         .unwrap()
         .insert(rev_sha.to_string(), resolver.clone());
     Some(resolver)
+}
+
+/// Look for a `tsconfig.json` at the tree root and parse its paths mapping.
+/// Nested tsconfigs under `packages/*/tsconfig.json` (monorepos) are ignored
+/// for v1 — the common case is a single root-level config that everyone
+/// inherits. Returns `None` if the file is missing, unparseable, or has no
+/// `compilerOptions.paths`.
+// r[impl callgraph.resolver.tsconfig-paths]
+fn load_tsconfig(
+    model: &Arc<RepographModel>,
+    tree: &BTreeMap<String, ObjectId>,
+) -> Option<TsconfigPaths> {
+    let tsconfig_path = "tsconfig.json";
+    let blob = tree.get(tsconfig_path)?;
+    let bytes = model.blob_bytes(blob).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    TsconfigPaths::parse(text, tsconfig_path)
 }
 
 fn resolved_call(

@@ -431,6 +431,9 @@ Namespace imports (`import * as ns from './m'`) MUST resolve property calls `ns.
 r[callgraph.resolver.cross-file-class-methods]
 When a property call `Cls.method()` has a receiver that is a named-imported class (`import { Cls } from './c'`), the resolver MUST follow the import into the target blob, find the class declaration matching the imported name, and resolve to the matching method — producing a `CrossFileMethod` target carrying the target path, blob SHA, class ordinal, and method ordinal. The same applies to `new Cls()` (resolves to the target class's constructor). Bare specifiers still classify as `ExternalModule`.
 
+r[callgraph.resolver.tsconfig-paths]
+When a `tsconfig.json` exists at the tree root, the resolver MUST load its `compilerOptions.paths` (JSONC format, with line comments / block comments / trailing commas supported) and route bare specifiers through it before classifying them as `ExternalModule`. Pattern matching supports exact strings and a single `*` wildcard (non-empty-match); `baseUrl` defaults to `"."` and is resolved relative to the `tsconfig.json`'s directory. Candidates that resolve to a tree path are treated identically to relative imports (extension probing + index fallback). `extends` and project references are a planned extension.
+
 r[callgraph.resolver.re-export-following]
 The cross-file resolver MUST follow re-export chains: `export { x } from './a'` and `export * from './a'` (without alias) are traversed transparently when looking up an exported name. Traversal MUST detect cycles, keyed by `(blob_sha, exported_name)`, and return `Unresolved` on cycle detection rather than looping.
 
