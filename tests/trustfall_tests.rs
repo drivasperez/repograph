@@ -536,6 +536,228 @@ fn external_bare_specifier_surface_carries_module_name() {
     assert_eq!(field_str(row, "externalModule"), "react");
 }
 
+// r[verify callgraph.schema.callable-call-edges]
+#[test]
+fn function_decl_outgoing_calls_lists_only_calls_in_its_body() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/a.ts",
+        "export function a() { b(); c(); }\n\
+         export function b() { helper(); }\n\
+         export function helper() {}\n\
+         export function c() {}\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                functionDecls {
+                    fn: name @output
+                    outgoingCalls {
+                        method: methodName @output
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let a_calls: Vec<String> = rows
+        .iter()
+        .filter(|r| field_str(r, "fn") == "a")
+        .map(|r| field_str(r, "method"))
+        .collect();
+    assert!(a_calls.contains(&"b".to_string()));
+    assert!(a_calls.contains(&"c".to_string()));
+    assert!(!a_calls.contains(&"helper".to_string()));
+    let b_calls: Vec<String> = rows
+        .iter()
+        .filter(|r| field_str(r, "fn") == "b")
+        .map(|r| field_str(r, "method"))
+        .collect();
+    assert_eq!(b_calls, vec!["helper".to_string()]);
+}
+
+// r[verify callgraph.schema.callable-call-edges]
+#[test]
+fn function_decl_incoming_calls_includes_cross_file_callers() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/helpers.ts",
+        "export function verifyOwnership() {}\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                functionDecls {
+                    fn: name @output
+                    incomingCalls {
+                        method: methodName @output
+                        file {
+                            fromFile: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "path") == "src/helpers.ts" && field_str(r, "fn") == "verifyOwnership"
+        })
+        .expect("verifyOwnership should appear");
+    assert_eq!(field_str(row, "method"), "verifyOwnership");
+    assert_eq!(field_str(row, "fromFile"), "src/handler.ts");
+}
+
+// r[verify callgraph.schema.callable-call-edges]
+#[test]
+fn transitive_callees_surfaces_indirect_targets() {
+    let mut f = FixtureRepo::new();
+    // handler → verifyOwnership → lowLevel
+    f.write(
+        "src/lowlevel.ts",
+        "export function lowLevel() {}\n",
+    );
+    f.write(
+        "src/helpers.ts",
+        "import { lowLevel } from \"./lowlevel\";\n\
+         export function verifyOwnership() { lowLevel(); }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                functionDecls {
+                    fn: name @output
+                    transitiveCallees(maxDepth: 5) {
+                        reached: name @output
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let reached_from_handle: Vec<String> = rows
+        .iter()
+        .filter(|r| field_str(r, "path") == "src/handler.ts" && field_str(r, "fn") == "handle")
+        .map(|r| field_str(r, "reached"))
+        .collect();
+    assert!(reached_from_handle.contains(&"verifyOwnership".to_string()));
+    assert!(reached_from_handle.contains(&"lowLevel".to_string()));
+}
+
+// r[verify callgraph.schema.callable-call-edges]
+#[test]
+fn transitive_callers_walks_backwards_through_imports() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/lowlevel.ts",
+        "export function lowLevel() {}\n",
+    );
+    f.write(
+        "src/helpers.ts",
+        "import { lowLevel } from \"./lowlevel\";\n\
+         export function verifyOwnership() { lowLevel(); }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                functionDecls {
+                    fn: name @output
+                    transitiveCallers(maxDepth: 5) {
+                        caller: name @output
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let callers_of_low: Vec<String> = rows
+        .iter()
+        .filter(|r| {
+            field_str(r, "path") == "src/lowlevel.ts" && field_str(r, "fn") == "lowLevel"
+        })
+        .map(|r| field_str(r, "caller"))
+        .collect();
+    assert!(callers_of_low.contains(&"verifyOwnership".to_string()));
+    assert!(callers_of_low.contains(&"handle".to_string()));
+}
+
+// r[verify callgraph.schema.callable-call-edges]
+#[test]
+fn transitive_callees_respects_max_depth() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/a.ts",
+        "export function a() { b(); }\n\
+         export function b() { c(); }\n\
+         export function c() { d(); }\n\
+         export function d() {}\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                functionDecls {
+                    fn: name @output
+                    transitiveCallees(maxDepth: 1) {
+                        reached: name @output
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let depth1_from_a: Vec<String> = rows
+        .iter()
+        .filter(|r| field_str(r, "fn") == "a")
+        .map(|r| field_str(r, "reached"))
+        .collect();
+    assert_eq!(depth1_from_a, vec!["b".to_string()]);
+}
+
 // r[verify callgraph.correctness.resolution-status-visible]
 #[test]
 fn unresolved_call_still_appears_with_unresolved_status() {

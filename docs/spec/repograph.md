@@ -439,6 +439,9 @@ r[callgraph.schema.caller-edges]
 r[callgraph.schema.callsite-edges]
 The `CallSite` vertex MUST expose resolution-carrying fields: `resolutionStatus: String!` (`"resolved" | "external" | "unresolved"`), `externalModule: String` (specifier when status is `external`; null otherwise), and the target edges `resolvedTo: FunctionDecl`, `resolvedToArrow: ArrowFunctionDecl`, `resolvedToMethod: Method` — at most one of which is non-null for any given call site. Unresolved call sites MUST still appear in query results with `resolutionStatus = "unresolved"` and all target edges null.
 
+r[callgraph.schema.callable-call-edges]
+`FunctionDecl` and `Method` MUST expose `outgoingCalls: [CallSite!]!` (call sites whose `caller_ordinal` matches the decl's qualified name — plain name for top-level functions, `ClassName.methodName` for methods) and `incomingCalls: [CallSite!]!` (call sites anywhere in the revision that resolve to this decl). They MUST also expose `transitiveCallees(maxDepth: Int): [FunctionDecl!]!` and `transitiveCallers(maxDepth: Int): [FunctionDecl!]!` — BFS closures over the resolved call graph bounded by `maxDepth` (default 5), de-duplicated by `(blob_sha, ordinal)`. Transitive edges intentionally yield only `FunctionDecl` targets in v0.1; arrow-function and method targets appear in `outgoingCalls` / `resolvedToArrow` / `resolvedToMethod` but are not re-entered by the transitive walk. `ArrowFunctionDecl` MUST expose `outgoingCalls` / `incomingCalls` too.
+
 ### 11.4 Correctness
 
 r[callgraph.correctness.resolution-status-visible]

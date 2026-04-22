@@ -116,6 +116,15 @@ type FunctionDecl {
     startLine: Int!
     endLine: Int!
     file: File!
+    # Call sites whose enclosing function is this decl.
+    outgoingCalls: [CallSite!]!
+    # Call sites elsewhere in the revision that resolve to this decl.
+    incomingCalls: [CallSite!]!
+    # Transitive closure of outgoing calls that land on FunctionDecls, bounded by
+    # `maxDepth` (defaults to 5). Results are de-duplicated by `(path, ordinal)`.
+    transitiveCallees(maxDepth: Int): [FunctionDecl!]!
+    # Transitive closure of incoming callers, bounded by `maxDepth` (defaults to 5).
+    transitiveCallers(maxDepth: Int): [FunctionDecl!]!
 }
 
 type ArrowFunctionDecl {
@@ -125,6 +134,8 @@ type ArrowFunctionDecl {
     startLine: Int!
     endLine: Int!
     file: File!
+    outgoingCalls: [CallSite!]!
+    incomingCalls: [CallSite!]!
 }
 
 type ClassDecl {
@@ -144,6 +155,10 @@ type Method {
     startLine: Int!
     endLine: Int!
     file: File!
+    outgoingCalls: [CallSite!]!
+    incomingCalls: [CallSite!]!
+    transitiveCallees(maxDepth: Int): [FunctionDecl!]!
+    transitiveCallers(maxDepth: Int): [FunctionDecl!]!
 }
 
 type InterfaceDecl {

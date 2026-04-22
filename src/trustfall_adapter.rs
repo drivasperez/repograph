@@ -62,21 +62,41 @@ pub enum Vertex {
     FunctionDecl {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
+        /// Index into `facts.function_decls` for the containing blob. Needed so
+        /// `incomingCalls` / `transitiveCallers` can identify this decl as a
+        /// resolver target without searching by name (which ambiguates if two
+        /// files each export a function called `foo`).
+        ordinal: usize,
         decl: Arc<FunctionDecl>,
     },
     ArrowFunctionDecl {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
+        ordinal: usize,
         decl: Arc<ArrowFunctionDecl>,
     },
     ClassDecl {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
+        /// Index into `facts.class_decls`. Needed so `ClassDecl.methods` can emit
+        /// `Vertex::Method` values with their `class_ordinal` set (which the
+        /// resolver's `Method` target refers to).
+        ordinal: usize,
         decl: Arc<ClassDecl>,
     },
     Method {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
+        /// Enclosing class name (unwrapped from `ClassDecl.name`). Needed to
+        /// reconstruct the `caller_ordinal` of call sites inside this method —
+        /// the call-site extractor stores it as `{class_name}.{method_name}`.
+        class_name: String,
+        /// Index of the enclosing class within `facts.class_decls`. Lets
+        /// `incomingCalls` identify this method as a resolved-to target without
+        /// searching by name.
+        class_ordinal: usize,
+        /// Index of this method within `class.methods`.
+        method_ordinal: usize,
         method: Arc<Method>,
     },
     InterfaceDecl {
@@ -244,6 +264,324 @@ fn resolved_call(
     resolved.get(ordinal).cloned()
 }
 
+/// Emit every `CallSite` vertex inside `file` whose `caller_ordinal` equals
+/// `qualified_caller`. Used by `FunctionDecl.outgoingCalls` and
+/// `Method.outgoingCalls`.
+fn outgoing_call_sites<'a>(
+    model: &Arc<RepographModel>,
+    rev: &Arc<RevisionMeta>,
+    file: &Arc<FileRow>,
+    qualified_caller: &str,
+) -> VertexIterator<'a, Vertex> {
+    let Ok(facts_arc) = model.facts_for(&file.path, &file.blob_sha) else {
+        return Box::new(std::iter::empty());
+    };
+    let Some(facts) = facts_arc.as_ref().as_ref() else {
+        return Box::new(std::iter::empty());
+    };
+    let out: Vec<Vertex> = facts
+        .call_sites
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, r)| r.caller_ordinal == qualified_caller)
+        .map(|(ordinal, r)| Vertex::CallSite {
+            rev: rev.clone(),
+            file: file.clone(),
+            record: Arc::new(r),
+            ordinal,
+        })
+        .collect();
+    Box::new(out.into_iter())
+}
+
+/// Identity of a callee target within a revision. Used as a dedup key for the BFS
+/// and for matching `incomingCalls` targets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CalleeKey {
+    /// A same-file or cross-file FunctionDecl.
+    Function { blob_sha: Vec<u8>, ordinal: usize },
+    /// An arrow function.
+    Arrow { blob_sha: Vec<u8>, ordinal: usize },
+    /// A class method.
+    Method {
+        blob_sha: Vec<u8>,
+        class_ordinal: usize,
+        method_ordinal: usize,
+    },
+}
+
+fn callee_key(blob_sha: &[u8], target: &ResolvedTarget) -> Option<CalleeKey> {
+    match target {
+        ResolvedTarget::FunctionDecl { ordinal, .. } => Some(CalleeKey::Function {
+            blob_sha: blob_sha.to_vec(),
+            ordinal: *ordinal,
+        }),
+        ResolvedTarget::CrossFileFunction {
+            blob_sha: target_blob,
+            ordinal,
+            ..
+        } => Some(CalleeKey::Function {
+            blob_sha: target_blob.clone(),
+            ordinal: *ordinal,
+        }),
+        ResolvedTarget::CrossFileArrow {
+            blob_sha: target_blob,
+            ordinal,
+            ..
+        } => Some(CalleeKey::Arrow {
+            blob_sha: target_blob.clone(),
+            ordinal: *ordinal,
+        }),
+        ResolvedTarget::Method {
+            class_ordinal,
+            method_ordinal,
+            ..
+        } => Some(CalleeKey::Method {
+            blob_sha: blob_sha.to_vec(),
+            class_ordinal: *class_ordinal,
+            method_ordinal: *method_ordinal,
+        }),
+        ResolvedTarget::ExternalModule { .. } => None,
+    }
+}
+
+/// Walk every file in the revision, calling `visit` with each resolved call plus
+/// the enclosing CallSite ordinal. Used by `incomingCalls` / `transitiveCallers`.
+fn walk_revision_call_sites<F>(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    mut visit: F,
+) where
+    F: FnMut(&Arc<FileRow>, usize, &ResolvedCall),
+{
+    let Ok(snap) = model.snapshot(&rev.sha) else {
+        return;
+    };
+    let Some(resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+        return;
+    };
+    for row in &snap.files {
+        let path = row.path.clone();
+        let blob = row.blob_sha;
+        let Ok(facts_arc) = model.facts_for(&path, &blob) else {
+            continue;
+        };
+        let Some(facts) = facts_arc.as_ref().as_ref() else {
+            continue;
+        };
+        let resolved = resolver.resolve_file(&path, &blob, facts);
+        let file_arc = Arc::new(row.clone());
+        for (i, rc) in resolved.iter().enumerate() {
+            visit(&file_arc, i, rc);
+        }
+    }
+}
+
+/// Find CallSite vertices across the revision that resolve to `target_key`.
+fn incoming_call_sites<'a>(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    target_key: CalleeKey,
+) -> VertexIterator<'a, Vertex> {
+    let mut out: Vec<Vertex> = Vec::new();
+    walk_revision_call_sites(model, resolvers, rev, |file, ordinal, rc| {
+        if let Some(target) = &rc.target
+            && let Some(key) = callee_key(file.blob_sha.as_slice(), target)
+            && key == target_key
+        {
+            out.push(Vertex::CallSite {
+                rev: rev.clone(),
+                file: file.clone(),
+                record: Arc::new(rc.site.clone()),
+                ordinal,
+            });
+        }
+    });
+    Box::new(out.into_iter())
+}
+
+/// BFS over outgoing calls. Starts at `(start_blob, start_caller)` and collects
+/// every FunctionDecl reached within `max_depth` hops, de-duplicated by
+/// `(blob_sha, ordinal)`.
+fn transitive_callees_vertices<'a>(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    start_file: &Arc<FileRow>,
+    start_caller: &str,
+    max_depth: usize,
+) -> VertexIterator<'a, Vertex> {
+    use std::collections::{HashSet, VecDeque};
+    let Some(_resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+        return Box::new(std::iter::empty());
+    };
+    let mut visited: HashSet<(Vec<u8>, usize)> = HashSet::new();
+    let mut out: Vec<Vertex> = Vec::new();
+    // Frontier items: (file, caller_qualified_name, depth).
+    let mut frontier: VecDeque<(Arc<FileRow>, String, usize)> = VecDeque::new();
+    frontier.push_back((start_file.clone(), start_caller.to_string(), 0));
+
+    while let Some((file, caller, depth)) = frontier.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(facts_arc) = model.facts_for(&file.path, &file.blob_sha) else {
+            continue;
+        };
+        let Some(facts) = facts_arc.as_ref().as_ref() else {
+            continue;
+        };
+        let Some(resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+            continue;
+        };
+        let resolved = resolver.resolve_file(&file.path, &file.blob_sha, facts);
+        for rc in resolved.iter() {
+            if rc.site.caller_ordinal != caller {
+                continue;
+            }
+            let Some(target) = &rc.target else { continue };
+            let (target_blob, target_ordinal, target_path, target_name, decl_opt): (
+                Vec<u8>,
+                usize,
+                String,
+                String,
+                Option<FunctionDecl>,
+            ) = match target {
+                ResolvedTarget::FunctionDecl { ordinal, name } => {
+                    let decl = facts.function_decls.get(*ordinal).cloned();
+                    (
+                        file.blob_sha.as_slice().to_vec(),
+                        *ordinal,
+                        file.path.clone(),
+                        name.clone(),
+                        decl,
+                    )
+                }
+                ResolvedTarget::CrossFileFunction {
+                    path,
+                    blob_sha,
+                    ordinal,
+                    name,
+                } => {
+                    let Ok(bid) = ObjectId::try_from(blob_sha.as_slice()) else {
+                        continue;
+                    };
+                    let decl = resolver
+                        .facts_for_blob(&bid)
+                        .and_then(|f| f.function_decls.get(*ordinal).cloned());
+                    (
+                        blob_sha.clone(),
+                        *ordinal,
+                        path.clone(),
+                        name.clone(),
+                        decl,
+                    )
+                }
+                // Arrows / methods are not counted as FunctionDecl output — the
+                // transitive edge schema is `[FunctionDecl!]` by design.
+                _ => continue,
+            };
+            if !visited.insert((target_blob.clone(), target_ordinal)) {
+                continue;
+            }
+            let Some(decl) = decl_opt else { continue };
+            let Some(target_file) = find_file_row(model, &rev.sha, &target_path) else {
+                continue;
+            };
+            let target_file = Arc::new(target_file);
+            out.push(Vertex::FunctionDecl {
+                rev: rev.clone(),
+                file: target_file.clone(),
+                ordinal: target_ordinal,
+                decl: Arc::new(decl.clone()),
+            });
+            // Enqueue for deeper BFS; the qualified caller name in the target
+            // file is the function's own name (top-level functions have no class
+            // prefix).
+            frontier.push_back((target_file, target_name, depth + 1));
+        }
+    }
+    Box::new(out.into_iter())
+}
+
+/// BFS over incoming calls. Starts at `target_key` and walks backwards through
+/// resolvers; each hop asks "who resolves to this?" and adds the *caller's*
+/// FunctionDecl (if the caller_ordinal matches a FunctionDecl in the caller's
+/// file).
+fn transitive_callers_vertices<'a>(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    start_key: CalleeKey,
+    max_depth: usize,
+) -> VertexIterator<'a, Vertex> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: HashSet<CalleeKey> = HashSet::new();
+    let mut out: Vec<Vertex> = Vec::new();
+    let mut frontier: VecDeque<(CalleeKey, usize)> = VecDeque::new();
+    frontier.push_back((start_key, 0));
+
+    while let Some((target, depth)) = frontier.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let mut this_hop_callers: Vec<(Arc<FileRow>, String)> = Vec::new();
+        walk_revision_call_sites(model, resolvers, rev, |file, _ordinal, rc| {
+            if let Some(t) = &rc.target
+                && let Some(k) = callee_key(file.blob_sha.as_slice(), t)
+                && k == target
+            {
+                this_hop_callers.push((file.clone(), rc.site.caller_ordinal.clone()));
+            }
+        });
+
+        for (caller_file, caller_name) in this_hop_callers {
+            let Ok(facts_arc) = model.facts_for(&caller_file.path, &caller_file.blob_sha) else {
+                continue;
+            };
+            let Some(facts) = facts_arc.as_ref().as_ref() else {
+                continue;
+            };
+            // Only promote the caller to a FunctionDecl vertex (and enqueue) when
+            // its caller_ordinal names a top-level function in its file.
+            let Some((ordinal, decl)) = facts
+                .function_decls
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name.as_deref() == Some(caller_name.as_str()))
+            else {
+                continue;
+            };
+            let key = CalleeKey::Function {
+                blob_sha: caller_file.blob_sha.as_slice().to_vec(),
+                ordinal,
+            };
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            out.push(Vertex::FunctionDecl {
+                rev: rev.clone(),
+                file: caller_file.clone(),
+                ordinal,
+                decl: Arc::new(decl.clone()),
+            });
+            frontier.push_back((key, depth + 1));
+        }
+    }
+    Box::new(out.into_iter())
+}
+
+fn max_depth_from(parameters: &EdgeParameters) -> usize {
+    match parameters.get("maxDepth") {
+        Some(FieldValue::Int64(n)) if *n > 0 => *n as usize,
+        Some(FieldValue::Uint64(n)) if *n > 0 => *n as usize,
+        _ => 5,
+    }
+}
+
 fn find_file_row(
     model: &Arc<RepographModel>,
     rev_sha: &str,
@@ -282,6 +620,7 @@ fn resolved_target_vertex<'a>(
             Box::new(std::iter::once(Vertex::FunctionDecl {
                 rev: rev.clone(),
                 file: file.clone(),
+                ordinal: *ordinal,
                 decl: Arc::new(decl.clone()),
             }))
         }
@@ -312,6 +651,7 @@ fn resolved_target_vertex<'a>(
             Box::new(std::iter::once(Vertex::FunctionDecl {
                 rev: rev.clone(),
                 file: Arc::new(target_file),
+                ordinal: *ordinal,
                 decl: Arc::new(decl.clone()),
             }))
         }
@@ -342,6 +682,7 @@ fn resolved_target_vertex<'a>(
             Box::new(std::iter::once(Vertex::ArrowFunctionDecl {
                 rev: rev.clone(),
                 file: Arc::new(target_file),
+                ordinal: *ordinal,
                 decl: Arc::new(decl.clone()),
             }))
         }
@@ -350,6 +691,7 @@ fn resolved_target_vertex<'a>(
             ResolvedTarget::Method {
                 class_ordinal,
                 method_ordinal,
+                class_name,
                 ..
             },
         ) => {
@@ -368,6 +710,9 @@ fn resolved_target_vertex<'a>(
             Box::new(std::iter::once(Vertex::Method {
                 rev: rev.clone(),
                 file: file.clone(),
+                class_name: class_name.clone(),
+                class_ordinal: *class_ordinal,
+                method_ordinal: *method_ordinal,
                 method: Arc::new(method.clone()),
             }))
         }
@@ -1370,16 +1715,27 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
 
             // ---- ClassDecl.methods ----
             ("ClassDecl", "methods") => resolve_neighbors_with(contexts, |v| match v {
-                Vertex::ClassDecl { rev, file, decl } => {
+                Vertex::ClassDecl {
+                    rev,
+                    file,
+                    ordinal: class_ordinal,
+                    decl,
+                } => {
                     let rev = rev.clone();
                     let file = file.clone();
+                    let class_name = decl.name.clone().unwrap_or_default();
+                    let class_ordinal = *class_ordinal;
                     let methods: Vec<Vertex> = decl
                         .methods
                         .iter()
                         .cloned()
-                        .map(|m| Vertex::Method {
+                        .enumerate()
+                        .map(|(method_ordinal, m)| Vertex::Method {
                             rev: rev.clone(),
                             file: file.clone(),
+                            class_name: class_name.clone(),
+                            class_ordinal,
+                            method_ordinal,
                             method: Arc::new(m),
                         })
                         .collect();
@@ -1387,6 +1743,188 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 }
                 _ => Box::new(std::iter::empty()),
             }),
+
+            // ---- FunctionDecl outgoingCalls / incomingCalls / transitive ----
+            // r[impl callgraph.schema.callable-call-edges]
+            ("FunctionDecl", "outgoingCalls") => {
+                let model = self.model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FunctionDecl { rev, file, decl, .. } => {
+                        let caller = decl.name.clone().unwrap_or_default();
+                        outgoing_call_sites(&model, rev, file, &caller)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("FunctionDecl", "incomingCalls") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FunctionDecl {
+                        rev,
+                        file,
+                        ordinal,
+                        ..
+                    } => {
+                        let key = CalleeKey::Function {
+                            blob_sha: file.blob_sha.as_slice().to_vec(),
+                            ordinal: *ordinal,
+                        };
+                        incoming_call_sites(&model, &resolvers, rev, key)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("FunctionDecl", "transitiveCallees") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                let max_depth = max_depth_from(_parameters);
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FunctionDecl { rev, file, decl, .. } => {
+                        let caller = decl.name.clone().unwrap_or_default();
+                        transitive_callees_vertices(
+                            &model, &resolvers, rev, file, &caller, max_depth,
+                        )
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("FunctionDecl", "transitiveCallers") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                let max_depth = max_depth_from(_parameters);
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::FunctionDecl {
+                        rev,
+                        file,
+                        ordinal,
+                        ..
+                    } => {
+                        let key = CalleeKey::Function {
+                            blob_sha: file.blob_sha.as_slice().to_vec(),
+                            ordinal: *ordinal,
+                        };
+                        transitive_callers_vertices(
+                            &model, &resolvers, rev, key, max_depth,
+                        )
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+
+            // ---- ArrowFunctionDecl outgoingCalls / incomingCalls ----
+            ("ArrowFunctionDecl", "outgoingCalls") => {
+                let model = self.model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::ArrowFunctionDecl { rev, file, decl, .. } => {
+                        let caller = decl.binding_name.clone().unwrap_or_default();
+                        outgoing_call_sites(&model, rev, file, &caller)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("ArrowFunctionDecl", "incomingCalls") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::ArrowFunctionDecl {
+                        rev,
+                        file,
+                        ordinal,
+                        ..
+                    } => {
+                        let key = CalleeKey::Arrow {
+                            blob_sha: file.blob_sha.as_slice().to_vec(),
+                            ordinal: *ordinal,
+                        };
+                        incoming_call_sites(&model, &resolvers, rev, key)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+
+            // ---- Method outgoingCalls / incomingCalls / transitive ----
+            ("Method", "outgoingCalls") => {
+                let model = self.model.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Method {
+                        rev,
+                        file,
+                        class_name,
+                        method,
+                        ..
+                    } => {
+                        let caller = format!("{class_name}.{}", method.name);
+                        outgoing_call_sites(&model, rev, file, &caller)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Method", "incomingCalls") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Method {
+                        rev,
+                        file,
+                        class_ordinal,
+                        method_ordinal,
+                        ..
+                    } => {
+                        let key = CalleeKey::Method {
+                            blob_sha: file.blob_sha.as_slice().to_vec(),
+                            class_ordinal: *class_ordinal,
+                            method_ordinal: *method_ordinal,
+                        };
+                        incoming_call_sites(&model, &resolvers, rev, key)
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Method", "transitiveCallees") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                let max_depth = max_depth_from(_parameters);
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Method {
+                        rev,
+                        file,
+                        class_name,
+                        method,
+                        ..
+                    } => {
+                        let caller = format!("{class_name}.{}", method.name);
+                        transitive_callees_vertices(
+                            &model, &resolvers, rev, file, &caller, max_depth,
+                        )
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+            ("Method", "transitiveCallers") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                let max_depth = max_depth_from(_parameters);
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::Method {
+                        rev,
+                        file,
+                        class_ordinal,
+                        method_ordinal,
+                        ..
+                    } => {
+                        let key = CalleeKey::Method {
+                            blob_sha: file.blob_sha.as_slice().to_vec(),
+                            class_ordinal: *class_ordinal,
+                            method_ordinal: *method_ordinal,
+                        };
+                        transitive_callers_vertices(
+                            &model, &resolvers, rev, key, max_depth,
+                        )
+                    }
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
 
             (ty, edge) => panic!("unknown edge {ty}.{edge}"),
         }
@@ -1619,9 +2157,11 @@ fn file_code_decl_edge<'a>(
                 .function_decls
                 .clone()
                 .into_iter()
-                .map(move |d| Vertex::FunctionDecl {
+                .enumerate()
+                .map(move |(ordinal, d)| Vertex::FunctionDecl {
                     rev: rev.clone(),
                     file: file.clone(),
+                    ordinal,
                     decl: Arc::new(d),
                 })
                 .collect::<Vec<_>>()
@@ -1632,9 +2172,11 @@ fn file_code_decl_edge<'a>(
                 .arrow_functions
                 .clone()
                 .into_iter()
-                .map(move |d| Vertex::ArrowFunctionDecl {
+                .enumerate()
+                .map(move |(ordinal, d)| Vertex::ArrowFunctionDecl {
                     rev: rev.clone(),
                     file: file.clone(),
+                    ordinal,
                     decl: Arc::new(d),
                 })
                 .collect::<Vec<_>>()
@@ -1645,9 +2187,11 @@ fn file_code_decl_edge<'a>(
                 .class_decls
                 .clone()
                 .into_iter()
-                .map(move |d| Vertex::ClassDecl {
+                .enumerate()
+                .map(move |(ordinal, d)| Vertex::ClassDecl {
                     rev: rev.clone(),
                     file: file.clone(),
+                    ordinal,
                     decl: Arc::new(d),
                 })
                 .collect::<Vec<_>>()
