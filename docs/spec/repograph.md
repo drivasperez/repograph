@@ -416,6 +416,9 @@ r[callgraph.strategy.this-method-calls]
 r[callgraph.strategy.import-following]
 The v0.1 resolver classifies bare specifiers (e.g. `"react"`) as `ExternalModule` without following them. Relative specifiers (`./foo`) are `Unresolved` — full `oxc_resolver` + tsconfig-aware following is a planned extension.
 
+r[callgraph.resolver.module-following]
+The resolver MUST provide a revision-scoped module path resolver that, given a specifier, a requesting file's path, and a tree snapshot (`path → blob_sha`), returns one of: a resolved path inside the tree, `External` (bare specifier), or `Unresolved` (relative specifier that does not match any in-tree path). The resolver MUST handle relative specifiers (`./`, `../`), extension probing (`.ts`, `.tsx`, `.d.ts`, `.mts`, `.cts`, `.jsx`, `.js`, `.mjs`, `.cjs`), index fallback (`./foo` → `./foo/index.<ext>`), and the TS convention alias `./mod.js` → `./mod.ts` (preferring the TS source over a sibling `.js` artifact). `tsconfig.json` path mapping and `package.json` `main` lookup are planned extensions.
+
 r[callgraph.strategy.unresolvable]
 The following call shapes are NOT required to resolve and MUST be classified `Unresolved` without error: property calls whose receiver the resolver didn't track, computed access (`obj[name]()`), calls through higher-order return values, `super.x()`, `new Foo()` where `Foo` is not a same-file class, and imports from relative paths.
 

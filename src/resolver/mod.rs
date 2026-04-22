@@ -25,6 +25,8 @@
 //! `callgraph.resolver.query-scoped-memoization`, `callgraph.strategy.best-effort`,
 //! `callgraph.strategy.name-in-scope`, `callgraph.strategy.this-method-calls`.
 
+pub mod module_resolution;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
