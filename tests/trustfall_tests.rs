@@ -646,6 +646,175 @@ fn cross_file_class_method_resolves_via_trustfall() {
     assert_eq!(field_str(row, "targetPath"), "src/svc.ts");
 }
 
+// r[verify callgraph.resolver.tsconfig-paths]
+#[test]
+fn tsconfig_paths_map_bare_specifier_to_internal_file() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "tsconfig.json",
+        "{\n\
+           \"compilerOptions\": {\n\
+             \"baseUrl\": \".\",\n\
+             \"paths\": {\n\
+               \"@app/*\": [\"src/*\"]\n\
+             }\n\
+           }\n\
+         }\n",
+    );
+    f.write(
+        "src/helpers.ts",
+        "export function verifyOwnership() {}\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"@app/helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    resolvedTo {
+                        fnName: name @output
+                        file {
+                            targetPath: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "path") == "src/handler.ts"
+                && field_str(r, "method") == "verifyOwnership"
+        })
+        .expect("@app/helpers → verifyOwnership should resolve");
+    assert_eq!(field_str(row, "status"), "resolved");
+    assert_eq!(field_str(row, "fnName"), "verifyOwnership");
+    assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
+}
+
+// r[verify callgraph.schema.callable-call-edges]
+// Proves the `§L8` permissions-drift lint shape actually surfaces a permission
+// key reached through a helper chain — handler → verifyOwnership →
+// permissions.check("write").
+#[test]
+fn transitive_permission_key_is_surfaced_through_helper_chain() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/perms.ts",
+        "export const permissions = {\n\
+           check(_: string) { return true; }\n\
+         };\n",
+    );
+    f.write(
+        "src/helpers.ts",
+        "import { permissions } from \"./perms\";\n\
+         export function verifyOwnership() { permissions.check(\"write\"); }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle() { verifyOwnership(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    // Same shape as `docs/queries.md §L8`, without the atRevision-diff half — we
+    // just want to see that `handle → permissions.check("write")` comes back.
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                functionDecls {
+                    fn: name @output
+                    transitiveCallees(maxDepth: 10) {
+                        outgoingCalls {
+                            receiver: receiverSyntax @output
+                            method: methodName @output
+                            args {
+                                ordinal: ordinal @output
+                                kind: kind @output
+                                perm: literalValue @output
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+
+    let hit = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "fn") == "handle"
+                && field_str(r, "receiver") == "permissions"
+                && field_str(r, "method") == "check"
+                && field_int(r, "ordinal") == 0
+                && field_str(r, "kind") == "string"
+                && field_str(r, "perm") == "write"
+        });
+    assert!(
+        hit.is_some(),
+        "expected handle → permissions.check(\"write\") via transitive walk; got {rows:?}"
+    );
+}
+
+// r[verify callgraph.resolver.tsconfig-paths]
+#[test]
+fn tsconfig_paths_do_not_map_unrelated_bare_specifiers() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "tsconfig.json",
+        "{\n\
+           \"compilerOptions\": {\n\
+             \"paths\": { \"@app/*\": [\"src/*\"] }\n\
+           }\n\
+         }\n",
+    );
+    f.write(
+        "src/a.ts",
+        "import { useState } from \"react\";\n\
+         export function App() { useState(0); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    externalModule: externalModule @output
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| field_str(r, "method") == "useState")
+        .expect("useState should appear");
+    assert_eq!(field_str(row, "status"), "external");
+    assert_eq!(field_str(row, "externalModule"), "react");
+}
+
 // r[verify callgraph.correctness.resolution-status-visible]
 #[test]
 fn external_bare_specifier_surface_carries_module_name() {
