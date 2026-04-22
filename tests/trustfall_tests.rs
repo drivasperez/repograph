@@ -881,6 +881,146 @@ fn newly_required_permission_is_surfaced_against_main_baseline() {
     assert_eq!(field_str(row, "perm"), "admin");
 }
 
+// r[verify callgraph.schema.callable-call-edges]
+// r[verify analysis.facts.call-sites]
+// End-to-end pin for `query-assert-has-access-diff.sh`. Fixture mirrors the
+// real ghg pattern: a class method transitively calls `assertHasAccess` with
+// an `allowList: [PermissionType.X]` options bag. On the feature branch, a
+// new permission key is added to the allowList — the query surfaces exactly
+// that pair and nothing else.
+#[test]
+fn assert_has_access_gained_permission_is_surfaced() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/permissions/AuthorizationService.ts",
+        "export async function assertHasAccess(_ctx: any, _opts: any): Promise<void> {}\n",
+    );
+    f.write(
+        "src/permissions/types.ts",
+        "export enum PermissionType {\n\
+           ViewFootprint,\n\
+           EditFootprint,\n\
+         }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { assertHasAccess } from \"./permissions/AuthorizationService\";\n\
+         import { PermissionType } from \"./permissions/types\";\n\
+         export async function assertCanViewFootprint(context: any, opts: any) {\n\
+           await assertHasAccess(context, {\n\
+             allowList: [PermissionType.ViewFootprint],\n\
+             allowAnyObject: false,\n\
+             objectId: opts.footprintId,\n\
+             identifier: opts.identifier,\n\
+           });\n\
+         }\n",
+    );
+    f.commit("main-baseline", "main: only ViewFootprint gate");
+
+    f.branch("feature");
+    f.write(
+        "src/handler.ts",
+        "import { assertHasAccess } from \"./permissions/AuthorizationService\";\n\
+         import { PermissionType } from \"./permissions/types\";\n\
+         export async function assertCanViewFootprint(context: any, opts: any) {\n\
+           await assertHasAccess(context, {\n\
+             allowList: [PermissionType.ViewFootprint, PermissionType.EditFootprint],\n\
+             allowAnyObject: false,\n\
+             objectId: opts.footprintId,\n\
+             identifier: opts.identifier,\n\
+           });\n\
+         }\n",
+    );
+    f.commit("feature-tip", "feature: also require EditFootprint");
+
+    let model = model_for(&f);
+
+    // Same shape as query-assert-has-access-diff.sh. We don't have the
+    // transitiveCallees-hop version wired (the caller invokes
+    // assertHasAccess directly, not through an extra helper), but the lint's
+    // script wraps this same `args / children` subtree inside a transitive
+    // walk — proving the children-edge + atBranch-diff structure is what
+    // matters here.
+    let vars: BTreeMap<String, FieldValue> = [
+        ("checker".to_string(), FieldValue::String("assertHasAccess".into())),
+        ("optArg".to_string(), FieldValue::Int64(1)),
+        ("objectKind".to_string(), FieldValue::String("object".into())),
+        ("allowList".to_string(), FieldValue::String("allowList".into())),
+        ("arrayKind".to_string(), FieldValue::String("array".into())),
+        ("memberKind".to_string(), FieldValue::String("member".into())),
+        ("zero".to_string(), FieldValue::Int64(0)),
+    ]
+    .into_iter()
+    .collect();
+
+    let rows = execute_query(
+        model,
+        r#"
+        query {
+            Head {
+                files {
+                    filePath: relativePath @output
+                    functionDecls {
+                        fn: name @output @tag(name: "f")
+                        outgoingCalls {
+                            methodName @filter(op: "=", value: ["$checker"])
+                            args {
+                                ordinal @filter(op: "=", value: ["$optArg"])
+                                kind @filter(op: "=", value: ["$objectKind"])
+                                children {
+                                    keyName @filter(op: "=", value: ["$allowList"])
+                                    kind @filter(op: "=", value: ["$arrayKind"])
+                                    children {
+                                        kind @filter(op: "=", value: ["$memberKind"])
+                                        perm: literalValue @output @tag(name: "p")
+                                    }
+                                }
+                            }
+                        }
+                        file {
+                            atBranch(name: "main") {
+                                functionDecls
+                                    @fold @transform(op: "count")
+                                    @filter(op: "=", value: ["$zero"]) {
+                                    name @filter(op: "=", value: ["%f"])
+                                    outgoingCalls {
+                                        methodName @filter(op: "=", value: ["$checker"])
+                                        args {
+                                            ordinal @filter(op: "=", value: ["$optArg"])
+                                            kind @filter(op: "=", value: ["$objectKind"])
+                                            children {
+                                                keyName @filter(op: "=", value: ["$allowList"])
+                                                kind @filter(op: "=", value: ["$arrayKind"])
+                                                children {
+                                                    kind @filter(op: "=", value: ["$memberKind"])
+                                                    literalValue @filter(op: "=", value: ["%p"])
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+        vars,
+    )
+    .unwrap();
+
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected exactly one gained permission; got {rows:?}"
+    );
+    let row = &rows[0];
+    assert_eq!(field_str(row, "filePath"), "src/handler.ts");
+    assert_eq!(field_str(row, "fn"), "assertCanViewFootprint");
+    assert_eq!(field_str(row, "perm"), "PermissionType.EditFootprint");
+}
+
 // r[verify analysis.facts.call-sites]
 #[test]
 fn nested_call_args_are_traversable_through_children() {
