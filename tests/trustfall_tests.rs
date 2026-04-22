@@ -594,6 +594,58 @@ fn namespace_import_resolves_via_trustfall() {
     assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
 }
 
+// r[verify callgraph.resolver.cross-file-class-methods]
+#[test]
+fn cross_file_class_method_resolves_via_trustfall() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/svc.ts",
+        "export class PermissionsService {\n\
+           check(_: string) { return true; }\n\
+         }\n",
+    );
+    f.write(
+        "src/handler.ts",
+        "import { PermissionsService } from \"./svc\";\n\
+         export function handle() { PermissionsService.check(\"read\"); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                callSites {
+                    receiver: receiverSyntax @output
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    resolvedToMethod {
+                        targetMethod: name @output
+                        file {
+                            targetPath: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let row = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "path") == "src/handler.ts"
+                && field_str(r, "receiver") == "PermissionsService"
+                && field_str(r, "method") == "check"
+        })
+        .expect("PermissionsService.check() call should appear");
+    assert_eq!(field_str(row, "status"), "resolved");
+    assert_eq!(field_str(row, "targetMethod"), "check");
+    assert_eq!(field_str(row, "targetPath"), "src/svc.ts");
+}
+
 // r[verify callgraph.correctness.resolution-status-visible]
 #[test]
 fn external_bare_specifier_surface_carries_module_name() {

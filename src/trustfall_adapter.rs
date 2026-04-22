@@ -342,6 +342,16 @@ fn callee_key(blob_sha: &[u8], target: &ResolvedTarget) -> Option<CalleeKey> {
             class_ordinal: *class_ordinal,
             method_ordinal: *method_ordinal,
         }),
+        ResolvedTarget::CrossFileMethod {
+            blob_sha: target_blob,
+            class_ordinal,
+            method_ordinal,
+            ..
+        } => Some(CalleeKey::Method {
+            blob_sha: target_blob.clone(),
+            class_ordinal: *class_ordinal,
+            method_ordinal: *method_ordinal,
+        }),
         ResolvedTarget::ExternalModule { .. } => None,
     }
 }
@@ -710,6 +720,44 @@ fn resolved_target_vertex<'a>(
             Box::new(std::iter::once(Vertex::Method {
                 rev: rev.clone(),
                 file: file.clone(),
+                class_name: class_name.clone(),
+                class_ordinal: *class_ordinal,
+                method_ordinal: *method_ordinal,
+                method: Arc::new(method.clone()),
+            }))
+        }
+        (
+            "resolvedToMethod",
+            ResolvedTarget::CrossFileMethod {
+                path,
+                blob_sha,
+                class_ordinal,
+                method_ordinal,
+                class_name,
+                ..
+            },
+        ) => {
+            let Ok(blob_id) = ObjectId::try_from(blob_sha.as_slice()) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(facts) = resolver.facts_for_blob(&blob_id) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(cls) = facts.class_decls.get(*class_ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(method) = cls.methods.get(*method_ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(target_file) = find_file_row(model, &rev.sha, path) else {
+                return Box::new(std::iter::empty());
+            };
+            Box::new(std::iter::once(Vertex::Method {
+                rev: rev.clone(),
+                file: Arc::new(target_file),
                 class_name: class_name.clone(),
                 class_ordinal: *class_ordinal,
                 method_ordinal: *method_ordinal,

@@ -428,6 +428,9 @@ Default imports (`import foo from './m'`) MUST resolve through the same pipeline
 r[callgraph.resolver.namespace-import]
 Namespace imports (`import * as ns from './m'`) MUST resolve property calls `ns.method()` through the target module's exports: `method` is looked up in the target's export table (via the same re-export chain following as named imports). Bare specifiers (`import * as _ from "lodash"`) classify calls as `ExternalModule`.
 
+r[callgraph.resolver.cross-file-class-methods]
+When a property call `Cls.method()` has a receiver that is a named-imported class (`import { Cls } from './c'`), the resolver MUST follow the import into the target blob, find the class declaration matching the imported name, and resolve to the matching method — producing a `CrossFileMethod` target carrying the target path, blob SHA, class ordinal, and method ordinal. The same applies to `new Cls()` (resolves to the target class's constructor). Bare specifiers still classify as `ExternalModule`.
+
 r[callgraph.resolver.re-export-following]
 The cross-file resolver MUST follow re-export chains: `export { x } from './a'` and `export * from './a'` (without alias) are traversed transparently when looking up an exported name. Traversal MUST detect cycles, keyed by `(blob_sha, exported_name)`, and return `Unresolved` on cycle detection rather than looping.
 

@@ -86,6 +86,17 @@ pub enum ResolvedTarget {
         ordinal: usize,
         name: String,
     },
+    /// A class method in another blob, reached via a named import of the class
+    /// (`import { Svc } from './s'; Svc.doThing()`).
+    // r[impl callgraph.resolver.cross-file-class-methods]
+    CrossFileMethod {
+        path: String,
+        blob_sha: Vec<u8>,
+        class_ordinal: usize,
+        method_ordinal: usize,
+        class_name: String,
+        method_name: String,
+    },
 }
 
 /// One resolved call site.
@@ -377,6 +388,11 @@ pub struct ExportResolution {
 pub enum CrossFileExportTarget {
     FunctionDecl { ordinal: usize, name: String },
     ArrowFunction { ordinal: usize, name: String },
+    /// A class declaration. Used when a named import of a class is property-accessed
+    /// (`import { Svc } from './s'; Svc.method()`); the caller then resolves the
+    /// method via [`CrossFileResolver::find_method_of`].
+    // r[impl callgraph.resolver.cross-file-class-methods]
+    Class { ordinal: usize, name: String },
 }
 
 impl CrossFileResolver {
@@ -583,22 +599,34 @@ impl CrossFileResolver {
                         from_path,
                     );
                 }
-                // Legacy shim: a named import being property-accessed with a bare
-                // specifier still counts as `ExternalModule`. This covers
-                // `import React from "react"; React.useState()` where the default
-                // import is used namespace-style — both default_local (see above)
-                // and this path classify externally.
+                // `import { Svc } from './s'; Svc.method()` — the import's local
+                // name is the class; look up the method in the target's class
+                // declaration.
+                // r[impl callgraph.resolver.cross-file-class-methods]
                 if let Some(receiver) = &cs.receiver_syntax
-                    && let Some(&(specifier, _)) = named_imports.get(receiver.as_str())
-                    && is_bare_specifier(specifier)
+                    && let Some(&(specifier, imported)) = named_imports.get(receiver.as_str())
                 {
-                    return ResolvedCall {
-                        site: cs.clone(),
-                        status: ResolutionStatus::ExternalModule,
-                        target: Some(ResolvedTarget::ExternalModule {
-                            specifier: specifier.to_string(),
-                        }),
-                    };
+                    if let Some(resolved) = self.resolve_import_method_call(
+                        cs,
+                        specifier,
+                        imported,
+                        cs.method_name.as_str(),
+                        from_path,
+                    ) {
+                        return resolved;
+                    }
+                    // Fall through: a named import whose target we couldn't tie to a
+                    // class + method is still classified as external if the
+                    // specifier is bare.
+                    if is_bare_specifier(specifier) {
+                        return ResolvedCall {
+                            site: cs.clone(),
+                            status: ResolutionStatus::ExternalModule,
+                            target: Some(ResolvedTarget::ExternalModule {
+                                specifier: specifier.to_string(),
+                            }),
+                        };
+                    }
                 }
                 unresolved(cs.clone())
             }
@@ -618,6 +646,21 @@ impl CrossFileResolver {
                             method_name: "constructor".into(),
                         }),
                     };
+                }
+                // `import { Svc } from './s'; new Svc()` — follow the class import
+                // into the target blob and resolve its constructor if present.
+                // r[impl callgraph.resolver.cross-file-class-methods]
+                if let Some(receiver) = &cs.receiver_syntax
+                    && let Some(&(specifier, imported)) = named_imports.get(receiver.as_str())
+                    && let Some(resolved) = self.resolve_import_method_call(
+                        cs,
+                        specifier,
+                        imported,
+                        "constructor",
+                        from_path,
+                    )
+                {
+                    return resolved;
                 }
                 unresolved(cs.clone())
             }
@@ -644,16 +687,76 @@ impl CrossFileResolver {
         match module_resolution::resolve(specifier, from_path, &self.tree) {
             ResolvedPath::InTree { blob_sha, .. } => {
                 match self.find_exported(&blob_sha, imported) {
-                    Some(export) => ResolvedCall {
-                        site: cs.clone(),
-                        status: ResolutionStatus::Resolved,
-                        target: Some(cross_file_target(&export)),
+                    Some(export) => match cross_file_target(&export) {
+                        Some(target) => ResolvedCall {
+                            site: cs.clone(),
+                            status: ResolutionStatus::Resolved,
+                            target: Some(target),
+                        },
+                        None => unresolved(cs.clone()),
                     },
                     None => unresolved(cs.clone()),
                 }
             }
             ResolvedPath::External | ResolvedPath::Unresolved => unresolved(cs.clone()),
         }
+    }
+
+    /// Resolve `receiver.method()` where `receiver` is a named-imported class.
+    /// Returns `Some(ResolvedCall)` when the import's target blob exports a class
+    /// with `imported_name`, and the class has a matching method. Everything else
+    /// (non-class exports, missing methods) yields `None` so the caller can fall
+    /// through to unresolved.
+    // r[impl callgraph.resolver.cross-file-class-methods]
+    fn resolve_import_method_call(
+        &self,
+        cs: &CallSiteRecord,
+        specifier: &str,
+        imported_name: &str,
+        method_name: &str,
+        from_path: &str,
+    ) -> Option<ResolvedCall> {
+        if is_bare_specifier(specifier) {
+            return Some(ResolvedCall {
+                site: cs.clone(),
+                status: ResolutionStatus::ExternalModule,
+                target: Some(ResolvedTarget::ExternalModule {
+                    specifier: specifier.to_string(),
+                }),
+            });
+        }
+        let ResolvedPath::InTree { blob_sha, .. } =
+            module_resolution::resolve(specifier, from_path, &self.tree)
+        else {
+            return None;
+        };
+        let export = self.find_exported(&blob_sha, imported_name)?;
+        let CrossFileExportTarget::Class {
+            ordinal: class_ordinal,
+            name: class_name,
+        } = &export.target
+        else {
+            return None;
+        };
+        let facts = self.fetch_facts(&export.blob_sha)?;
+        let cls = facts.class_decls.get(*class_ordinal)?;
+        let (method_ordinal, _method) = cls
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.name == method_name)?;
+        Some(ResolvedCall {
+            site: cs.clone(),
+            status: ResolutionStatus::Resolved,
+            target: Some(ResolvedTarget::CrossFileMethod {
+                path: export.path.clone(),
+                blob_sha: export.blob_sha.as_slice().to_vec(),
+                class_ordinal: *class_ordinal,
+                method_ordinal,
+                class_name: class_name.clone(),
+                method_name: method_name.to_string(),
+            }),
+        })
     }
 
     /// Resolve `name` as an exported symbol in `blob`, following re-export chains with
@@ -789,6 +892,16 @@ fn resolve_local_decl(
             },
         });
     }
+    if let Some((ordinal, found)) = find_class_ordinal(facts, name) {
+        return Some(ExportResolution {
+            path: path.to_string(),
+            blob_sha: *blob,
+            target: CrossFileExportTarget::Class {
+                ordinal,
+                name: found,
+            },
+        });
+    }
     None
 }
 
@@ -818,24 +931,41 @@ fn find_arrow_ordinal(facts: &Facts, name: &str) -> Option<(usize, String)> {
         })
 }
 
-fn cross_file_target(export: &ExportResolution) -> ResolvedTarget {
+fn find_class_ordinal(facts: &Facts, name: &str) -> Option<(usize, String)> {
+    facts
+        .class_decls
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            c.name
+                .as_ref()
+                .filter(|n| n.as_str() == name)
+                .map(|n| (i, n.clone()))
+        })
+}
+
+fn cross_file_target(export: &ExportResolution) -> Option<ResolvedTarget> {
     match &export.target {
         CrossFileExportTarget::FunctionDecl { ordinal, name } => {
-            ResolvedTarget::CrossFileFunction {
+            Some(ResolvedTarget::CrossFileFunction {
                 path: export.path.clone(),
                 blob_sha: export.blob_sha.as_slice().to_vec(),
                 ordinal: *ordinal,
                 name: name.clone(),
-            }
+            })
         }
         CrossFileExportTarget::ArrowFunction { ordinal, name } => {
-            ResolvedTarget::CrossFileArrow {
+            Some(ResolvedTarget::CrossFileArrow {
                 path: export.path.clone(),
                 blob_sha: export.blob_sha.as_slice().to_vec(),
                 ordinal: *ordinal,
                 name: name.clone(),
-            }
+            })
         }
+        // A bare call to a class name isn't a call shape we resolve in v0.1 — `Svc()`
+        // without `new` isn't a valid TS call target. The caller should pass through
+        // to unresolved.
+        CrossFileExportTarget::Class { .. } => None,
     }
 }
 
@@ -1537,6 +1667,129 @@ mod tests {
         let resolver = make_resolver(&[("a.ts", caller_sha)], map);
         let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
         assert_eq!(resolved[0].status, ResolutionStatus::ExternalModule);
+    }
+
+    // r[verify callgraph.resolver.cross-file-class-methods]
+    #[test]
+    fn named_class_import_property_call_resolves_to_cross_file_method() {
+        let caller_sha = sha(1);
+        let target_sha = sha(2);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![named_import("./svc", "Svc", "Svc")],
+            call_sites: vec![site(
+                "<module>",
+                Some("Svc"),
+                "check",
+                CallKindHint::Property,
+            )],
+            ..Default::default()
+        });
+        let target_facts = Arc::new(Facts {
+            class_decls: vec![ClassDecl {
+                name: Some("Svc".into()),
+                is_exported: true,
+                loc: loc(),
+                ctor_count: 0,
+                methods: vec![
+                    Method {
+                        name: "other".into(),
+                        is_static: true,
+                        kind: MethodKind::Method,
+                        loc: loc(),
+                    },
+                    Method {
+                        name: "check".into(),
+                        is_static: true,
+                        kind: MethodKind::Method,
+                        loc: loc(),
+                    },
+                ],
+            }],
+            exports: vec![Export {
+                kind: ExportKind::Named {
+                    names: vec!["Svc".into()],
+                },
+                loc: loc(),
+            }],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        map.insert(target_sha, target_facts);
+        let resolver = make_resolver(
+            &[("a.ts", caller_sha), ("svc.ts", target_sha)],
+            map,
+        );
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::Resolved);
+        match &resolved[0].target {
+            Some(ResolvedTarget::CrossFileMethod {
+                path,
+                class_name,
+                method_name,
+                class_ordinal,
+                method_ordinal,
+                ..
+            }) => {
+                assert_eq!(path, "svc.ts");
+                assert_eq!(class_name, "Svc");
+                assert_eq!(method_name, "check");
+                assert_eq!(*class_ordinal, 0);
+                assert_eq!(*method_ordinal, 1);
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+    }
+
+    // r[verify callgraph.resolver.cross-file-class-methods]
+    #[test]
+    fn named_class_import_new_resolves_to_cross_file_constructor() {
+        let caller_sha = sha(1);
+        let target_sha = sha(2);
+        let caller_facts = Arc::new(Facts {
+            imports: vec![named_import("./svc", "Svc", "Svc")],
+            call_sites: vec![site(
+                "<module>",
+                Some("Svc"),
+                "constructor",
+                CallKindHint::New,
+            )],
+            ..Default::default()
+        });
+        let target_facts = Arc::new(Facts {
+            class_decls: vec![ClassDecl {
+                name: Some("Svc".into()),
+                is_exported: true,
+                loc: loc(),
+                ctor_count: 1,
+                methods: vec![Method {
+                    name: "constructor".into(),
+                    is_static: false,
+                    kind: MethodKind::Constructor,
+                    loc: loc(),
+                }],
+            }],
+            exports: vec![Export {
+                kind: ExportKind::Named {
+                    names: vec!["Svc".into()],
+                },
+                loc: loc(),
+            }],
+            ..Default::default()
+        });
+        let mut map = HashMap::new();
+        map.insert(caller_sha, caller_facts.clone());
+        map.insert(target_sha, target_facts);
+        let resolver = make_resolver(
+            &[("a.ts", caller_sha), ("svc.ts", target_sha)],
+            map,
+        );
+        let resolved = resolver.resolve_file("a.ts", &caller_sha, &caller_facts);
+        assert_eq!(resolved[0].status, ResolutionStatus::Resolved);
+        assert!(matches!(
+            &resolved[0].target,
+            Some(ResolvedTarget::CrossFileMethod { method_name, .. }) if method_name == "constructor"
+        ));
     }
 
     #[test]
