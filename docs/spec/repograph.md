@@ -419,6 +419,12 @@ The v0.1 resolver classifies bare specifiers (e.g. `"react"`) as `ExternalModule
 r[callgraph.resolver.module-following]
 The resolver MUST provide a revision-scoped module path resolver that, given a specifier, a requesting file's path, and a tree snapshot (`path → blob_sha`), returns one of: a resolved path inside the tree, `External` (bare specifier), or `Unresolved` (relative specifier that does not match any in-tree path). The resolver MUST handle relative specifiers (`./`, `../`), extension probing (`.ts`, `.tsx`, `.d.ts`, `.mts`, `.cts`, `.jsx`, `.js`, `.mjs`, `.cjs`), index fallback (`./foo` → `./foo/index.<ext>`), and the TS convention alias `./mod.js` → `./mod.ts` (preferring the TS source over a sibling `.js` artifact). `tsconfig.json` path mapping and `package.json` `main` lookup are planned extensions.
 
+r[callgraph.resolver.cross-file]
+The resolver MUST provide a `CrossFileResolver` that, given a revision's tree snapshot and a callback returning `Facts` for an arbitrary blob, follows named imports through relative specifiers into the target blob's exports. A named import whose target blob exports a matching `function` or arrow function binding MUST classify the call site as `Resolved` with a `CrossFileFunction` / `CrossFileArrow` target that carries the target path, blob SHA, and declaration ordinal. Cross-file resolution for default imports, namespace imports, and class methods via imported classes is a planned extension (Facts today don't capture default / namespace import local names).
+
+r[callgraph.resolver.re-export-following]
+The cross-file resolver MUST follow re-export chains: `export { x } from './a'` and `export * from './a'` (without alias) are traversed transparently when looking up an exported name. Traversal MUST detect cycles, keyed by `(blob_sha, exported_name)`, and return `Unresolved` on cycle detection rather than looping.
+
 r[callgraph.strategy.unresolvable]
 The following call shapes are NOT required to resolve and MUST be classified `Unresolved` without error: property calls whose receiver the resolver didn't track, computed access (`obj[name]()`), calls through higher-order return values, `super.x()`, `new Foo()` where `Foo` is not a same-file class, and imports from relative paths.
 
