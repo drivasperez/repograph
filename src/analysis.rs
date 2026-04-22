@@ -187,6 +187,14 @@ pub struct Import {
     pub named_imports: Vec<NamedImport>,
     pub has_default: bool,
     pub has_namespace: bool,
+    /// Local binding name for `import foo from './m'`. `None` when `has_default` is
+    /// false. Captured so the cross-file resolver can treat `foo()` as a named
+    /// `"default"` export in the target blob.
+    pub default_local: Option<String>,
+    /// Local binding name for `import * as ns from './m'`. `None` when
+    /// `has_namespace` is false. Captured so `ns.method()` resolves to the target
+    /// blob's `method` export.
+    pub namespace_local: Option<String>,
     pub loc: Loc,
 }
 
@@ -728,15 +736,19 @@ mod extract {
     fn import_to_fact<'a>(import: &ImportDeclaration<'a>, lines: &LineIndex) -> Import {
         let mut has_default = false;
         let mut has_namespace = false;
+        let mut default_local: Option<String> = None;
+        let mut namespace_local: Option<String> = None;
         let mut named_imports = Vec::new();
         if let Some(specifiers) = &import.specifiers {
             for spec in specifiers {
                 match spec {
-                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
                         has_default = true;
+                        default_local = Some(d.local.name.to_string());
                     }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
                         has_namespace = true;
+                        namespace_local = Some(n.local.name.to_string());
                     }
                     ImportDeclarationSpecifier::ImportSpecifier(s) => {
                         named_imports.push(NamedImport {
@@ -754,6 +766,8 @@ mod extract {
             named_imports,
             has_default,
             has_namespace,
+            default_local,
+            namespace_local,
             loc: lines.loc(import.span),
         }
     }

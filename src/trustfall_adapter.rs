@@ -2393,6 +2393,14 @@ fn import_property(d: &Import, p: &str) -> FieldValue {
         "isTypeOnly" => FieldValue::Boolean(d.is_type_only),
         "hasDefault" => FieldValue::Boolean(d.has_default),
         "hasNamespace" => FieldValue::Boolean(d.has_namespace),
+        "defaultLocal" => match &d.default_local {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
+        "namespaceLocal" => match &d.namespace_local {
+            Some(s) => FieldValue::String(s.clone().into()),
+            None => FieldValue::Null,
+        },
         "startLine" => FieldValue::Int64(d.loc.start_line as i64),
         "endLine" => FieldValue::Int64(d.loc.end_line as i64),
         _ => FieldValue::Null,

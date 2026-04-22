@@ -83,5 +83,21 @@ across fan-in, audits, history archaeology, and analytical SQL.
 Every requirement in [`spec/repograph.md`](spec/repograph.md) is either fully
 implemented or explicitly documented as a planned extension. The
 [`execution-plan.md`](execution-plan.md) carries per-pass detail and the list of
-follow-up items (richer resolver, full CallSite / FunctionDecl edges in the Trustfall
-schema, aggregation fixtures on real data).
+follow-up items.
+
+**Transitive callgraph port (2026-04):** the cross-file resolver, re-export chain
+following, and `FunctionDecl` / `Method` `outgoingCalls` / `incomingCalls` /
+`transitiveCallees(maxDepth)` / `transitiveCallers(maxDepth)` edges all shipped.
+Callers can now express the transitive permission-drift lint in the Trustfall schema
+(see `docs/queries.md` §L8). Deferred from this port:
+
+- Default and namespace imports (the analyzer captures `has_default: bool` /
+  `has_namespace: bool` but not the local binding name — extending `Import` to
+  carry `default_local` / `namespace_local` unblocks these).
+- Cross-file class-method resolution via property calls on imported classes.
+- `tsconfig.json` `paths` mapping in the module resolver.
+
+See `docs/design-notes/transitive-callgraph-port.md` for the design brief that
+framed this work (the scope choices diverged in two places: we took the
+repograph-native path resolver over the tempdir + `oxc_resolver` option, and we
+restricted cross-file resolution to named imports only in v0.1).

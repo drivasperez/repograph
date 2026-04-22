@@ -27,7 +27,7 @@ fn open_creates_schema_and_is_idempotent() {
     let path = td.path().join(".repograph/index.db");
     let cache = Cache::open(&path).unwrap();
 
-    assert_eq!(cache.schema_version().unwrap(), 4);
+    assert_eq!(cache.schema_version().unwrap(), 5);
     let tables = cache.list_tables().unwrap();
     assert_eq!(
         tables,
@@ -59,9 +59,9 @@ fn open_creates_schema_and_is_idempotent() {
 
     drop(cache);
 
-    // Re-opening runs migrations again and must stay at version 4.
+    // Re-opening runs migrations again and must stay at the current schema version.
     let cache2 = Cache::open(&path).unwrap();
-    assert_eq!(cache2.schema_version().unwrap(), 4);
+    assert_eq!(cache2.schema_version().unwrap(), 5);
 }
 
 // r[verify cache.schema.migrations-on-open]
@@ -364,6 +364,8 @@ fn round_trip_all_fact_kinds() {
             }],
             has_default: false,
             has_namespace: false,
+            default_local: None,
+            namespace_local: None,
             loc,
         }],
         exports: vec![

@@ -944,6 +944,76 @@ One row per newly-introduced call to `child_process.exec`. Substitute any
 `(receiver, method)` pair; or drop the `receiverSyntax` filter + add a
 `callKindHint = "simple"` filter to catch bare-call cases like `eval()`.
 
+### L8. Transitive permission-drift — helpers included
+
+`query-perms-diff.sh` (§L7's predecessor) catches drift only when a service method
+*directly* calls `PermissionsService.check("...")`. In practice most service methods
+push permission checks down into a helper — `verifyOwnership(user, resource)`, which
+then calls `permissions.check("...")`. The direct-call lint misses those.
+
+With the cross-file callgraph resolver (`callgraph.resolver.cross-file`), the same
+lint becomes a transitive-closure walk: for each exported method on a service class,
+collect every `permissions.check("...")` reachable through `transitiveCallees`, and
+diff the permission set against `main`.
+
+```graphql
+query {
+  Branch(name: "main") {
+    files {
+      filePath: relativePath @output
+      functionDecls {
+        fn: name @output @tag(name: "f")
+        transitiveCallees(maxDepth: 10) {
+          # Any call-site inside the reached decl that looks like a permission check.
+          outgoingCalls {
+            receiver: receiverSyntax @filter(op: "=", value: ["$svc"])
+            method: methodName @filter(op: "=", value: ["$m"])
+            args {
+              ordinal @filter(op: "=", value: ["$zero"])
+              kind @filter(op: "=", value: ["$string"])
+              perm: literalValue @output @tag(name: "p")
+            }
+          }
+        }
+        # On HEAD: same shape; if the set of reachable permission keys differs,
+        # this function drifted.
+        file {
+          atRevision(sha: "$headSha") {
+            functionDecls
+              @fold @transform(op: "count")
+              @filter(op: "=", value: ["$zero"]) {
+                name @filter(op: "=", value: ["%f"])
+                transitiveCallees(maxDepth: 10) {
+                  outgoingCalls {
+                    receiverSyntax @filter(op: "=", value: ["$svc"])
+                    methodName @filter(op: "=", value: ["$m"])
+                    args {
+                      ordinal @filter(op: "=", value: ["$zero"])
+                      kind @filter(op: "=", value: ["$string"])
+                      literalValue @filter(op: "=", value: ["%p"])
+                    }
+                  }
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+```bash
+$BIN query $REPO '<above>' \
+  --var svc=permissions --var m=check --var string=string --var zero=0 \
+  --var headSha=$HEAD_SHA
+```
+
+One row per `(function, permission-key)` that existed on `main` but no longer has a
+structural twin on HEAD. The `maxDepth: 10` bound is deliberate — permission checks
+nested deeper than that are rare in practice and unbounded DFS is a footgun on large
+codebases. Tune up/down per project.
+
 ### Wiring the lints up in CI
 
 One common pattern is to run all of them in a single script and bail on first

@@ -190,6 +190,10 @@ type Import {
     isTypeOnly: Boolean!
     hasDefault: Boolean!
     hasNamespace: Boolean!
+    # Local binding name for `import foo from './m'`. Null when hasDefault is false.
+    defaultLocal: String
+    # Local binding name for `import * as ns from './m'`. Null when hasNamespace is false.
+    namespaceLocal: String
     startLine: Int!
     endLine: Int!
     file: File!

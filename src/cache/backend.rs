@@ -72,6 +72,7 @@ pub(super) fn apply_migrations(conn: &Connection) -> Result<(), CacheError> {
             1 => migration_0002_lazy_cache(&tx)?,
             2 => migration_0003_normalized_facts(&tx)?,
             3 => migration_0004_call_site_arg_literal(&tx)?,
+            4 => migration_0005_import_default_namespace_locals(&tx)?,
             other => unreachable!("no migration to reach version {other}"),
         }
         tx.execute("UPDATE _schema_version SET version = ?1", [step + 1])?;
@@ -411,6 +412,23 @@ fn migration_0004_call_site_arg_literal(tx: &Transaction<'_>) -> Result<(), Cach
     Ok(())
 }
 
+// r[impl callgraph.resolver.cross-file]
+//
+// Extends the `imports` table with the local-binding columns the default / namespace
+// resolver paths need. Paired with `FACTS_FORMAT_VERSION = 2`, so any cached row from
+// a v1 analyzer is re-parsed into v2 rows — no in-place migration of blob facts.
+fn migration_0005_import_default_namespace_locals(
+    tx: &Transaction<'_>,
+) -> Result<(), CacheError> {
+    tx.execute_batch(
+        r#"
+        ALTER TABLE imports ADD COLUMN default_local TEXT;
+        ALTER TABLE imports ADD COLUMN namespace_local TEXT;
+        "#,
+    )?;
+    Ok(())
+}
+
 /// Write `facts` (or just the parse-error stamp) fanned out across every normalized fact
 /// table. Caller must hold a transaction around this call so the rows land atomically.
 // r[impl cache.facts.normalized]
@@ -567,7 +585,7 @@ pub(super) fn write_facts_row(
     }
     for (ii, decl) in facts.imports.iter().enumerate() {
         conn.execute(
-            "INSERT INTO imports (blob_sha, analyzer_id, ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO imports (blob_sha, analyzer_id, ordinal, specifier, is_type_only, has_default, has_namespace, default_local, namespace_local, loc_start_byte, loc_end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 blob_sha,
                 analyzer_id,
@@ -576,6 +594,8 @@ pub(super) fn write_facts_row(
                 decl.is_type_only as i64,
                 decl.has_default as i64,
                 decl.has_namespace as i64,
+                decl.default_local,
+                decl.namespace_local,
                 decl.loc.start_byte as i64,
                 decl.loc.end_byte as i64,
                 decl.loc.start_line as i64,
@@ -1005,7 +1025,7 @@ fn fill_imports_and_named(
     out: &mut HashMap<Vec<u8>, Facts>,
 ) -> Result<(), CacheError> {
     let sql = format!(
-        "SELECT blob_sha, ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
+        "SELECT blob_sha, ordinal, specifier, is_type_only, has_default, has_namespace, default_local, namespace_local, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE analyzer_id = ? AND blob_sha IN ({}) ORDER BY blob_sha, ordinal",
         placeholders(blobs.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1020,7 +1040,9 @@ fn fill_imports_and_named(
                     named_imports: Vec::new(),
                     has_default: row.get::<_, i64>(4)? != 0,
                     has_namespace: row.get::<_, i64>(5)? != 0,
-                    loc: loc_from_row(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?),
+                    default_local: row.get::<_, Option<String>>(6)?,
+                    namespace_local: row.get::<_, Option<String>>(7)?,
+                    loc: loc_from_row(row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?),
                 });
             }
         }
@@ -1439,7 +1461,7 @@ fn read_imports(
     analyzer_id: i64,
 ) -> Result<Vec<Import>, CacheError> {
     let mut stmt = conn.prepare(
-        "SELECT ordinal, specifier, is_type_only, has_default, has_namespace, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
+        "SELECT ordinal, specifier, is_type_only, has_default, has_namespace, default_local, namespace_local, loc_start_byte, loc_end_byte, start_line, end_line FROM imports WHERE blob_sha = ?1 AND analyzer_id = ?2 ORDER BY ordinal",
     )?;
     let base: Vec<(i64, Import)> = stmt
         .query_map(params![blob_sha, analyzer_id], |r| {
@@ -1451,7 +1473,9 @@ fn read_imports(
                     named_imports: Vec::new(),
                     has_default: r.get::<_, i64>(3)? != 0,
                     has_namespace: r.get::<_, i64>(4)? != 0,
-                    loc: loc_from_row(r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?),
+                    default_local: r.get::<_, Option<String>>(5)?,
+                    namespace_local: r.get::<_, Option<String>>(6)?,
+                    loc: loc_from_row(r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?),
                 },
             ))
         })?

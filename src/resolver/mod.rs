@@ -876,6 +876,8 @@ mod tests {
                 }],
                 has_default: false,
                 has_namespace: false,
+                default_local: None,
+                namespace_local: None,
                 loc: loc(),
             }],
             call_sites: vec![site("<module>", None, "useState", CallKindHint::Simple)],
@@ -1016,6 +1018,34 @@ mod tests {
             }],
             has_default: false,
             has_namespace: false,
+            default_local: None,
+            namespace_local: None,
+            loc: loc(),
+        }
+    }
+
+    fn default_import(specifier: &str, local: &str) -> Import {
+        Import {
+            specifier: specifier.into(),
+            is_type_only: false,
+            named_imports: vec![],
+            has_default: true,
+            has_namespace: false,
+            default_local: Some(local.into()),
+            namespace_local: None,
+            loc: loc(),
+        }
+    }
+
+    fn namespace_import(specifier: &str, local: &str) -> Import {
+        Import {
+            specifier: specifier.into(),
+            is_type_only: false,
+            named_imports: vec![],
+            has_default: false,
+            has_namespace: true,
+            default_local: None,
+            namespace_local: Some(local.into()),
             loc: loc(),
         }
     }

@@ -20,11 +20,12 @@ mod backend;
 /// Schema version this build of the library knows how to open. Incremented by any
 /// migration that isn't backward-compatible with earlier releases.
 // r[impl cache.schema.version-table]
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// Binary-format version of a `Facts` entry. Bumping this forces cached rows to be
 /// re-parsed because the analyzer row's `facts_format_version` will no longer match.
-pub const FACTS_FORMAT_VERSION: i64 = 1;
+/// v2 adds `imports.default_local` and `imports.namespace_local`.
+pub const FACTS_FORMAT_VERSION: i64 = 2;
 
 /// Errors emitted by the cache layer.
 // r[impl arch.errors.typed]

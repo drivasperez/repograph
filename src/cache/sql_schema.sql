@@ -176,6 +176,8 @@ CREATE TABLE imports (
     is_type_only INTEGER NOT NULL,
     has_default INTEGER NOT NULL,
     has_namespace INTEGER NOT NULL,
+    default_local TEXT,
+    namespace_local TEXT,
     loc_start_byte INTEGER NOT NULL,
     loc_end_byte INTEGER NOT NULL,
     start_line INTEGER NOT NULL,

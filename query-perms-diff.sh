@@ -10,9 +10,9 @@
 #   ./query-perms-diff.sh <repo> [service=PermissionsService] [method=check] [branch=main]
 #
 # Caveat: this is DIRECT calls only. A service method that checks permissions
-# transitively via a helper (e.g. `verifyOwnership()`) is invisible to this lint —
-# that case needs a cross-file call-graph resolver, which is the Pass 4 follow-up in
-# docs/execution-plan.md.
+# transitively via a helper (e.g. `verifyOwnership()`) is invisible to this lint.
+# Use the transitive variant (docs/queries.md §L8) which walks
+# `FunctionDecl.transitiveCallees(maxDepth: …)` through the cross-file resolver.
 set -euo pipefail
 
 REPO="${1:-.}"
