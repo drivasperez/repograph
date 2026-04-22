@@ -436,6 +436,9 @@ The Trustfall schema MUST expose a `CallSite` vertex with fields: `callerOrdinal
 r[callgraph.schema.caller-edges]
 `File` MUST expose `callSites: [CallSite!]!` (module-level + any descendant call in the file's AST). `FunctionDecl.callSites` / `Method.callSites` (call sites whose `caller_ordinal` matches the decl's qualified name) are planned follow-ups.
 
+r[callgraph.schema.callsite-edges]
+The `CallSite` vertex MUST expose resolution-carrying fields: `resolutionStatus: String!` (`"resolved" | "external" | "unresolved"`), `externalModule: String` (specifier when status is `external`; null otherwise), and the target edges `resolvedTo: FunctionDecl`, `resolvedToArrow: ArrowFunctionDecl`, `resolvedToMethod: Method` — at most one of which is non-null for any given call site. Unresolved call sites MUST still appear in query results with `resolutionStatus = "unresolved"` and all target edges null.
+
 ### 11.4 Correctness
 
 r[callgraph.correctness.resolution-status-visible]

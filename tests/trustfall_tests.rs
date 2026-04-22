@@ -448,3 +448,123 @@ fn adapter_invariants_hold() {
     // basic consistency.
     check_adapter_invariants(schema(), adapter);
 }
+
+// r[verify callgraph.resolver.cross-file]
+// r[verify callgraph.correctness.resolution-status-visible]
+#[test]
+fn cross_file_named_import_resolves_via_trustfall() {
+    let mut f = FixtureRepo::new();
+    // Helper file defines the callee.
+    f.write(
+        "src/helpers.ts",
+        "export function verifyOwnership(u: string, r: string) { return true; }\n",
+    );
+    // Caller imports the helper by name and invokes it.
+    f.write(
+        "src/handler.ts",
+        "import { verifyOwnership } from \"./helpers\";\n\
+         export function handle(u: string, r: string) { verifyOwnership(u, r); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                path: relativePath @output
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    resolvedTo {
+                        fnName: name @output
+                        file {
+                            targetPath: relativePath @output
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+
+    let row = rows
+        .iter()
+        .find(|r| {
+            field_str(r, "path") == "src/handler.ts"
+                && field_str(r, "method") == "verifyOwnership"
+        })
+        .expect("verifyOwnership call site on handler.ts should appear");
+
+    assert_eq!(field_str(row, "status"), "resolved");
+    assert_eq!(field_str(row, "fnName"), "verifyOwnership");
+    assert_eq!(field_str(row, "targetPath"), "src/helpers.ts");
+}
+
+// r[verify callgraph.correctness.resolution-status-visible]
+#[test]
+fn external_bare_specifier_surface_carries_module_name() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/a.ts",
+        "import { useState } from \"react\";\nexport function App() { useState(0); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                    externalModule: externalModule @output
+                }
+            }
+        }
+        "#,
+    );
+
+    let row = rows
+        .iter()
+        .find(|r| field_str(r, "method") == "useState")
+        .expect("useState call site should appear");
+    assert_eq!(field_str(row, "status"), "external");
+    assert_eq!(field_str(row, "externalModule"), "react");
+}
+
+// r[verify callgraph.correctness.resolution-status-visible]
+#[test]
+fn unresolved_call_still_appears_with_unresolved_status() {
+    let mut f = FixtureRepo::new();
+    f.write(
+        "src/a.ts",
+        // `obj` is a parameter — receiver is untracked, so this call is unresolvable.
+        "export function stuff(obj: any) { obj.doThing(); }\n",
+    );
+    f.commit("c1", "c1");
+    let model = model_for(&f);
+
+    let rows = run(
+        &model,
+        r#"
+        query {
+            Files {
+                callSites {
+                    method: methodName @output
+                    status: resolutionStatus @output
+                }
+            }
+        }
+        "#,
+    );
+
+    let row = rows
+        .iter()
+        .find(|r| field_str(r, "method") == "doThing")
+        .expect("doThing call site should appear");
+    assert_eq!(field_str(row, "status"), "unresolved");
+}

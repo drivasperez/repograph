@@ -314,7 +314,12 @@ impl QuerySession {
 /// Callback used by [`CrossFileResolver`] to fetch `Facts` for an arbitrary blob. The
 /// model layer wires this to `RepographModel::facts_for`; the resolver never reaches
 /// into the cache or git directly (that would break `arch.layers`).
-pub type FactsFetcher = dyn Fn(&ObjectId) -> Option<Arc<Facts>> + Send + Sync;
+///
+/// The callback deliberately does NOT require `Send + Sync`: typical implementations
+/// capture an `Arc<RepographModel>` which in turn holds a gix `Repository` containing
+/// `RefCell`s that aren't `Sync`. The resolver is used single-threaded within a query
+/// execution, so no thread-safety is required here.
+pub type FactsFetcher = dyn Fn(&ObjectId) -> Option<Arc<Facts>>;
 
 /// Revision-scoped cross-file call-site resolver.
 ///
@@ -348,11 +353,15 @@ pub struct CrossFileResolver {
     /// to report the target file path back to callers.
     path_by_blob: BTreeMap<ObjectId, String>,
     facts_fetcher: Arc<FactsFetcher>,
-    /// Memoizes the result of [`Self::resolve_exported`] keyed by `(blob, exported_name)`.
+    /// Memoizes the result of [`Self::find_exported`] keyed by `(blob, exported_name)`.
     // r[impl callgraph.resolver.re-export-following]
     export_memo: Mutex<HashMap<(ObjectId, String), Option<ExportResolution>>>,
     /// Memoizes per-file call-site resolution keyed by `blob_sha` within this session.
     file_memo: Mutex<HashMap<ObjectId, Arc<Vec<ResolvedCall>>>>,
+    /// Memoizes `facts_fetcher` results so we only materialize Facts per blob once per
+    /// session — re-export chain walks otherwise refetch the same blob under several
+    /// exported names.
+    facts_cache: Mutex<HashMap<ObjectId, Option<Arc<Facts>>>>,
 }
 
 /// Result of resolving an `import { foo }` specifier — the concrete declaration the
@@ -387,11 +396,40 @@ impl CrossFileResolver {
             facts_fetcher,
             export_memo: Mutex::new(HashMap::new()),
             file_memo: Mutex::new(HashMap::new()),
+            facts_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn fetch_facts(&self, blob: &ObjectId) -> Option<Arc<Facts>> {
+        {
+            let cache = self.facts_cache.lock().unwrap();
+            if let Some(hit) = cache.get(blob) {
+                return hit.clone();
+            }
+        }
+        let fetched = (self.facts_fetcher)(blob);
+        self.facts_cache
+            .lock()
+            .unwrap()
+            .insert(*blob, fetched.clone());
+        fetched
     }
 
     pub fn commit_sha(&self) -> &[u8] {
         &self.commit_sha
+    }
+
+    /// Path associated with `blob` in this revision's tree, if any. Used by the
+    /// Trustfall adapter to construct cross-file target vertices.
+    pub fn path_for(&self, blob: &ObjectId) -> Option<&str> {
+        self.path_by_blob.get(blob).map(|s| s.as_str())
+    }
+
+    /// Direct fetch of a target blob's facts through the cross-file cache. Exposed so
+    /// the adapter can materialise cross-file `FunctionDecl` / `ArrowFunctionDecl`
+    /// target vertices without a second trip through the model.
+    pub fn facts_for_blob(&self, blob: &ObjectId) -> Option<Arc<Facts>> {
+        self.fetch_facts(blob)
     }
 
     /// Classify every call site in `facts`, following cross-file imports where possible.
@@ -608,7 +646,7 @@ impl CrossFileResolver {
             return None;
         }
 
-        let Some(facts) = (self.facts_fetcher)(blob) else {
+        let Some(facts) = self.fetch_facts(blob) else {
             self.memoize_export(blob, name, None);
             return None;
         };

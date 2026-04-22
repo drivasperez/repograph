@@ -189,10 +189,9 @@ type Export {
     file: File!
 }
 
-# Raw call-site record as extracted by the analyzer. Resolution
-# (`CallResolutionStatus`, `resolvedTo`, `incomingCalls`) is a planned follow-up; v0.1
-# exposes only the unresolved record so downstream tools can work with call sites
-# immediately.
+# Raw call-site record as extracted by the analyzer plus the cross-file resolver's
+# classification. Every CallSite carries a `resolutionStatus` so unresolved calls
+# remain queryable (see `callgraph.correctness.resolution-status-visible`).
 type CallSite {
     # Qualified name of the enclosing function/method; `<module>` for module-level calls.
     callerOrdinal: String!
@@ -204,11 +203,24 @@ type CallSite {
     column: Int!
     # Coarse shape hint: "simple" | "property" | "new" | "super".
     callKindHint: String!
+    # Resolver classification: "resolved" | "external" | "unresolved".
+    resolutionStatus: String!
+    # Module specifier when `resolutionStatus = "external"`. Null otherwise.
+    externalModule: String
     # Positional arguments in source order. Every argument produces exactly one
     # CallArg vertex; complex shapes (objects, nested calls, templates with
     # interpolation, spread) are recorded with kind = "other".
     args: [CallArg!]!
     file: File!
+    # Target function declaration (same-file or cross-file). Non-null when the
+    # resolver landed on a `function foo()` in the callee's scope.
+    resolvedTo: FunctionDecl
+    # Target arrow-function binding. Non-null when the resolver landed on an
+    # `export const foo = (...) => ...` (same-file or cross-file).
+    resolvedToArrow: ArrowFunctionDecl
+    # Target class method. Non-null for `this.method()`, `new Foo()`, and other
+    # shapes where resolution lands on a method vertex.
+    resolvedToMethod: Method
 }
 
 # One positional argument on a call site.

@@ -6,8 +6,10 @@
 //!
 //! Requirements covered: `arch.layers.trustfall`, `schema.*`, `api.schema-sdl-published`.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use gix::ObjectId;
 use trustfall::FieldValue;
 use trustfall::Schema;
 use trustfall::provider::{
@@ -23,6 +25,9 @@ use crate::analysis::{
 use crate::git::{FileChange as GitFileChange, WalkMode, is_binary_bytes};
 use crate::model::{
     FileRow, RepographModel, RevisionMeta, RevisionSnapshot, children_of, files_under,
+};
+use crate::resolver::{
+    CrossFileResolver, FactsFetcher, ResolutionStatus, ResolvedCall, ResolvedTarget,
 };
 
 /// The Trustfall schema SDL served by this library.
@@ -104,11 +109,19 @@ pub enum Vertex {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
         record: Arc<CallSiteRecord>,
+        /// 0-based index into the containing blob's `facts.call_sites`. Needed to
+        /// cross-reference the resolver's per-file `Vec<ResolvedCall>` output without
+        /// re-running the classification.
+        ordinal: usize,
     },
     CallArg {
         rev: Arc<RevisionMeta>,
         file: Arc<FileRow>,
         call_site: Arc<CallSiteRecord>,
+        /// Ordinal of the enclosing `CallSite` within its blob — carried so the
+        /// `CallArg.callSite` back-edge can reconstruct a `Vertex::CallSite` that
+        /// still keys correctly into the resolver's per-file `ResolvedCall` list.
+        call_site_ordinal: usize,
         arg: Arc<CallArgRecord>,
     },
     // r[impl schema.file-change]
@@ -154,15 +167,250 @@ impl trustfall::provider::Typename for Vertex {
 // r[impl arch.layers.trustfall]
 pub struct RepographAdapter {
     model: Arc<RepographModel>,
+    /// One cross-file resolver per revision. Created lazily the first time a
+    /// resolution property is requested for a given revision; reused for the rest of
+    /// the query, so re-export chain following and facts-for-target-blob caches
+    /// amortise across every resolved call within the same query.
+    resolvers: Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
 }
 
 impl RepographAdapter {
     pub fn new(model: Arc<RepographModel>) -> Self {
-        Self { model }
+        Self {
+            model,
+            resolvers: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn model(&self) -> &Arc<RepographModel> {
         &self.model
+    }
+
+}
+
+/// Free-function equivalent of [`RepographAdapter::resolver_for`]; lets closures that
+/// capture `Arc<RepographModel>` + the resolver cache directly avoid borrowing `&self`.
+fn get_or_create_resolver(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev_sha: &str,
+) -> Option<Arc<CrossFileResolver>> {
+    {
+        let cache = resolvers.lock().unwrap();
+        if let Some(hit) = cache.get(rev_sha) {
+            return Some(hit.clone());
+        }
+    }
+    let snap = model.snapshot(rev_sha).ok()?;
+    let mut tree: BTreeMap<String, ObjectId> = BTreeMap::new();
+    for row in &snap.files {
+        tree.insert(row.path.clone(), row.blob_sha);
+    }
+    let path_by_blob: Arc<BTreeMap<ObjectId, String>> = Arc::new(
+        tree.iter().map(|(p, b)| (*b, p.clone())).collect(),
+    );
+    let model_clone = model.clone();
+    let fetcher: Arc<FactsFetcher> = Arc::new(move |blob: &ObjectId| {
+        let path = path_by_blob.get(blob)?;
+        let arc_opt = model_clone.facts_for(path, blob).ok()?;
+        match arc_opt.as_ref() {
+            Some(f) => Some(Arc::new(f.clone())),
+            None => None,
+        }
+    });
+    let resolver = Arc::new(CrossFileResolver::new(
+        hex_to_bytes(rev_sha),
+        tree,
+        fetcher,
+    ));
+    resolvers
+        .lock()
+        .unwrap()
+        .insert(rev_sha.to_string(), resolver.clone());
+    Some(resolver)
+}
+
+fn resolved_call(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    file: &Arc<FileRow>,
+    ordinal: usize,
+) -> Option<ResolvedCall> {
+    let resolver = get_or_create_resolver(model, resolvers, &rev.sha)?;
+    let facts_arc = model.facts_for(&file.path, &file.blob_sha).ok()?;
+    let facts = facts_arc.as_ref().as_ref()?;
+    let resolved = resolver.resolve_file(&file.path, &file.blob_sha, facts);
+    resolved.get(ordinal).cloned()
+}
+
+fn find_file_row(
+    model: &Arc<RepographModel>,
+    rev_sha: &str,
+    path: &str,
+) -> Option<FileRow> {
+    let snap = model.snapshot(rev_sha).ok()?;
+    let idx = snap.files_by_path.get(path).copied()?;
+    Some(snap.files[idx].clone())
+}
+
+/// Build the target vertex for one of `CallSite.resolvedTo / resolvedToArrow /
+/// resolvedToMethod`. Same-file targets read the caller's own facts; cross-file
+/// targets go through the resolver's blob cache.
+fn resolved_target_vertex<'a>(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    file: &Arc<FileRow>,
+    rc: &ResolvedCall,
+    edge: &str,
+) -> VertexIterator<'a, Vertex> {
+    let Some(target) = &rc.target else {
+        return Box::new(std::iter::empty());
+    };
+    match (edge, target) {
+        ("resolvedTo", ResolvedTarget::FunctionDecl { ordinal, .. }) => {
+            let Ok(facts_arc) = model.facts_for(&file.path, &file.blob_sha) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(facts) = facts_arc.as_ref().as_ref() else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(decl) = facts.function_decls.get(*ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            Box::new(std::iter::once(Vertex::FunctionDecl {
+                rev: rev.clone(),
+                file: file.clone(),
+                decl: Arc::new(decl.clone()),
+            }))
+        }
+        (
+            "resolvedTo",
+            ResolvedTarget::CrossFileFunction {
+                path,
+                blob_sha,
+                ordinal,
+                ..
+            },
+        ) => {
+            let Ok(blob_id) = ObjectId::try_from(blob_sha.as_slice()) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(facts) = resolver.facts_for_blob(&blob_id) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(decl) = facts.function_decls.get(*ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(target_file) = find_file_row(model, &rev.sha, path) else {
+                return Box::new(std::iter::empty());
+            };
+            Box::new(std::iter::once(Vertex::FunctionDecl {
+                rev: rev.clone(),
+                file: Arc::new(target_file),
+                decl: Arc::new(decl.clone()),
+            }))
+        }
+        (
+            "resolvedToArrow",
+            ResolvedTarget::CrossFileArrow {
+                path,
+                blob_sha,
+                ordinal,
+                ..
+            },
+        ) => {
+            let Ok(blob_id) = ObjectId::try_from(blob_sha.as_slice()) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(resolver) = get_or_create_resolver(model, resolvers, &rev.sha) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(facts) = resolver.facts_for_blob(&blob_id) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(decl) = facts.arrow_functions.get(*ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(target_file) = find_file_row(model, &rev.sha, path) else {
+                return Box::new(std::iter::empty());
+            };
+            Box::new(std::iter::once(Vertex::ArrowFunctionDecl {
+                rev: rev.clone(),
+                file: Arc::new(target_file),
+                decl: Arc::new(decl.clone()),
+            }))
+        }
+        (
+            "resolvedToMethod",
+            ResolvedTarget::Method {
+                class_ordinal,
+                method_ordinal,
+                ..
+            },
+        ) => {
+            let Ok(facts_arc) = model.facts_for(&file.path, &file.blob_sha) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(facts) = facts_arc.as_ref().as_ref() else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(cls) = facts.class_decls.get(*class_ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            let Some(method) = cls.methods.get(*method_ordinal) else {
+                return Box::new(std::iter::empty());
+            };
+            Box::new(std::iter::once(Vertex::Method {
+                rev: rev.clone(),
+                file: file.clone(),
+                method: Arc::new(method.clone()),
+            }))
+        }
+        _ => Box::new(std::iter::empty()),
+    }
+}
+
+fn resolved_status(
+    model: &Arc<RepographModel>,
+    resolvers: &Arc<Mutex<HashMap<String, Arc<CrossFileResolver>>>>,
+    rev: &Arc<RevisionMeta>,
+    file: &Arc<FileRow>,
+    ordinal: usize,
+) -> &'static str {
+    match resolved_call(model, resolvers, rev, file, ordinal) {
+        Some(rc) => match rc.status {
+            ResolutionStatus::Resolved => "resolved",
+            ResolutionStatus::ExternalModule => "external",
+            ResolutionStatus::Unresolved => "unresolved",
+        },
+        None => "unresolved",
+    }
+}
+
+fn hex_to_bytes(sha: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sha.len() / 2);
+    let bytes = sha.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = hex_digit(bytes[i]);
+        let lo = hex_digit(bytes[i + 1]);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
     }
 }
 
@@ -518,6 +766,42 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
 
             // ---- CallSite ----
             // r[impl callgraph.schema.callsite-vertex]
+            // r[impl callgraph.correctness.resolution-status-visible]
+            ("CallSite", "resolutionStatus") => {
+                // Resolution lives on the adapter (it owns the CrossFileResolver cache),
+                // not as a pure function of the record — so we branch out to a
+                // closure that captures `self` indirectly through the adapter state.
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                resolve_property_with(contexts, move |v| match v {
+                    Vertex::CallSite {
+                        rev, file, ordinal, ..
+                    } => {
+                        let status =
+                            resolved_status(&model, &resolvers, rev, file, *ordinal);
+                        FieldValue::String(status.into())
+                    }
+                    _ => FieldValue::Null,
+                })
+            }
+            ("CallSite", "externalModule") => {
+                let model = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                resolve_property_with(contexts, move |v| match v {
+                    Vertex::CallSite {
+                        rev, file, ordinal, ..
+                    } => match resolved_call(&model, &resolvers, rev, file, *ordinal) {
+                        Some(rc) => match rc.target {
+                            Some(ResolvedTarget::ExternalModule { specifier }) => {
+                                FieldValue::String(specifier.into())
+                            }
+                            _ => FieldValue::Null,
+                        },
+                        None => FieldValue::Null,
+                    },
+                    _ => FieldValue::Null,
+                })
+            }
             ("CallSite", p) => {
                 let prop = p.to_string();
                 resolve_property_with(contexts, move |v| match v {
@@ -984,10 +1268,16 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
 
             // ---- CallSite.args ----
             ("CallSite", "args") => resolve_neighbors_with(contexts, |v| match v {
-                Vertex::CallSite { rev, file, record } => {
+                Vertex::CallSite {
+                    rev,
+                    file,
+                    record,
+                    ordinal,
+                } => {
                     let rev = rev.clone();
                     let file = file.clone();
                     let cs = record.clone();
+                    let call_site_ordinal = *ordinal;
                     let args: Vec<Vertex> = record
                         .args
                         .iter()
@@ -996,6 +1286,7 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                             rev: rev.clone(),
                             file: file.clone(),
                             call_site: cs.clone(),
+                            call_site_ordinal,
                             arg: Arc::new(a),
                         })
                         .collect();
@@ -1004,15 +1295,50 @@ impl<'a> BasicAdapter<'a> for RepographAdapter {
                 _ => Box::new(std::iter::empty()),
             }),
 
+            // ---- CallSite.resolvedTo / resolvedToArrow / resolvedToMethod ----
+            // r[impl callgraph.schema.callsite-edges]
+            (
+                "CallSite",
+                edge @ ("resolvedTo" | "resolvedToArrow" | "resolvedToMethod"),
+            ) => {
+                let model_a = self.model.clone();
+                let resolvers = self.resolvers.clone();
+                let edge = edge.to_string();
+                resolve_neighbors_with(contexts, move |v| match v {
+                    Vertex::CallSite {
+                        rev,
+                        file,
+                        ordinal,
+                        ..
+                    } => match resolved_call(&model_a, &resolvers, rev, file, *ordinal) {
+                        Some(rc) => resolved_target_vertex(
+                            &model_a,
+                            &resolvers,
+                            rev,
+                            file,
+                            &rc,
+                            &edge,
+                        ),
+                        None => Box::new(std::iter::empty()) as VertexIterator<'a, _>,
+                    },
+                    _ => Box::new(std::iter::empty()),
+                })
+            }
+
             // ---- CallArg.callSite / CallArg.file ----
             ("CallArg", "callSite") => resolve_neighbors_with(contexts, |v| match v {
-                Vertex::CallArg { rev, file, call_site, .. } => {
-                    Box::new(std::iter::once(Vertex::CallSite {
-                        rev: rev.clone(),
-                        file: file.clone(),
-                        record: call_site.clone(),
-                    }))
-                }
+                Vertex::CallArg {
+                    rev,
+                    file,
+                    call_site,
+                    call_site_ordinal,
+                    ..
+                } => Box::new(std::iter::once(Vertex::CallSite {
+                    rev: rev.clone(),
+                    file: file.clone(),
+                    record: call_site.clone(),
+                    ordinal: *call_site_ordinal,
+                })),
                 _ => Box::new(std::iter::empty()),
             }),
 
@@ -1397,10 +1723,12 @@ fn file_code_decl_edge<'a>(
                 .call_sites
                 .clone()
                 .into_iter()
-                .map(move |r| Vertex::CallSite {
+                .enumerate()
+                .map(move |(i, r)| Vertex::CallSite {
                     rev: rev.clone(),
                     file: file.clone(),
                     record: Arc::new(r),
+                    ordinal: i,
                 })
                 .collect::<Vec<_>>()
                 .into_iter(),
