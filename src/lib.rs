@@ -51,7 +51,12 @@ pub mod cache;
 pub mod fill_coalesce;
 pub mod git;
 pub mod model;
+pub mod plan;
 pub mod resolver;
 pub mod trustfall_adapter;
 
+pub use plan::{
+    AccessEvent, AccessOp, AccessRecorder, DataSourceKind, NoopRecorder, PlanError, PlanOptions,
+    PlanSmell, QueryPlan, RecorderMode, VecRecorder, plan_query,
+};
 pub use trustfall_adapter::{execute_query, schema_sdl};

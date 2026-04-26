@@ -669,3 +669,114 @@ impl Drop for IndexTransaction<'_> {
         }
     }
 }
+
+/// Object-safe trait covering every method [`IndexTransaction`] exposes to the model
+/// layer. Lets the query planner swap in a [`crate::plan::recording_cache::RecordingTx`]
+/// at the fill sites without touching the underlying SQL paths.
+///
+/// `commit` and `rollback` consume the writer; on a trait object they take
+/// `Box<Self>` so the inner DuckDB transaction is dropped at the right point.
+pub trait BatchWriter<'c>: 'c {
+    fn write_facts(
+        &self,
+        blob_sha: &[u8],
+        analyzer_id: i64,
+        facts: &Facts,
+        parse_error: Option<&str>,
+    ) -> Result<(), CacheError>;
+
+    fn set_materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<(), CacheError>;
+
+    fn upsert_tree_entry(
+        &self,
+        commit_sha: &[u8],
+        entry: &CachedTreeEntry,
+    ) -> Result<(), CacheError>;
+
+    fn upsert_tree_entries_bulk(
+        &self,
+        commit_sha: &[u8],
+        entries: &[CachedTreeEntry],
+    ) -> Result<(), CacheError>;
+
+    fn upsert_diff_record(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+        record: &CachedDiffRecord,
+    ) -> Result<(), CacheError>;
+
+    fn upsert_commit(
+        &self,
+        header: &CommitHeader,
+        parents: &[Vec<u8>],
+    ) -> Result<(), CacheError>;
+
+    fn commit(self: Box<Self>) -> Result<(), CacheError>;
+    fn rollback(self: Box<Self>) -> Result<(), CacheError>;
+}
+
+impl<'c> BatchWriter<'c> for IndexTransaction<'c> {
+    fn write_facts(
+        &self,
+        blob_sha: &[u8],
+        analyzer_id: i64,
+        facts: &Facts,
+        parse_error: Option<&str>,
+    ) -> Result<(), CacheError> {
+        IndexTransaction::write_facts(self, blob_sha, analyzer_id, facts, parse_error)
+    }
+
+    fn set_materialization_flag(
+        &self,
+        sha: &[u8],
+        kind: MaterializationKind,
+    ) -> Result<(), CacheError> {
+        IndexTransaction::set_materialization_flag(self, sha, kind)
+    }
+
+    fn upsert_tree_entry(
+        &self,
+        commit_sha: &[u8],
+        entry: &CachedTreeEntry,
+    ) -> Result<(), CacheError> {
+        IndexTransaction::upsert_tree_entry(self, commit_sha, entry)
+    }
+
+    fn upsert_tree_entries_bulk(
+        &self,
+        commit_sha: &[u8],
+        entries: &[CachedTreeEntry],
+    ) -> Result<(), CacheError> {
+        IndexTransaction::upsert_tree_entries_bulk(self, commit_sha, entries)
+    }
+
+    fn upsert_diff_record(
+        &self,
+        from_sha: Option<&[u8]>,
+        to_sha: &[u8],
+        record: &CachedDiffRecord,
+    ) -> Result<(), CacheError> {
+        IndexTransaction::upsert_diff_record(self, from_sha, to_sha, record)
+    }
+
+    fn upsert_commit(
+        &self,
+        header: &CommitHeader,
+        parents: &[Vec<u8>],
+    ) -> Result<(), CacheError> {
+        IndexTransaction::upsert_commit(self, header, parents)
+    }
+
+    fn commit(self: Box<Self>) -> Result<(), CacheError> {
+        IndexTransaction::commit(*self)
+    }
+
+    fn rollback(self: Box<Self>) -> Result<(), CacheError> {
+        IndexTransaction::rollback(*self)
+    }
+}

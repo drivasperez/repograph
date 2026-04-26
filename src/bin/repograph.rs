@@ -19,7 +19,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use repograph::git::WalkMode;
-use repograph::model::{IndexEvent, RepographModel, WarmScope};
+use repograph::model::{CachePolicy, IndexEvent, RepographModel, WarmScope};
+use repograph::plan::{PlanOptions, RecorderMode, plan_query};
 use repograph::trustfall_adapter::{RepographAdapter, schema, schema_sdl};
 use trustfall::FieldValue;
 
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
         "warm" => cmd_warm(rest),
         "index" => cmd_index_legacy(rest),
         "query" => cmd_query(rest),
+        "plan" => cmd_plan(rest),
         "head" => cmd_head(rest),
         "schema" => cmd_schema(rest),
         "help" | "-h" | "--help" => {
@@ -64,6 +66,9 @@ commands:
     repograph warm   <repo> [--scope head|branch:<name>|range:<from>..<to>|all]
     repograph index  <repo> [--branch <name>] [--first-parent]   (legacy alias)
     repograph query  <repo> <graphql> [--limit N] [--var NAME=VALUE]...
+    repograph plan   <repo> <graphql> [--limit N] [--var NAME=VALUE]...
+                                      [--format text|json] [--cold-cache]
+                                      [--suppress-writes] [--verbose]
     repograph head   <repo>
     repograph schema"
     );
@@ -275,6 +280,126 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
         printed += 1;
     }
     Ok(())
+}
+
+// r[impl plan.cli.subcommand]
+fn cmd_plan(args: &[String]) -> Result<(), String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut vars: BTreeMap<String, FieldValue> = BTreeMap::new();
+    let mut format = PlanFormat::Text;
+    let mut cold_cache = false;
+    let mut suppress_writes = false;
+    let mut verbose = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--limit requires a value".to_string())?;
+                limit = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("--limit must be a non-negative integer, got {raw}"))?,
+                );
+            }
+            "--var" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--var requires a NAME=VALUE argument".to_string())?;
+                let (name, value) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--var expects NAME=VALUE, got {raw}"))?;
+                let field = if let Ok(n) = value.parse::<i64>() {
+                    FieldValue::Int64(n)
+                } else if value == "true" {
+                    FieldValue::Boolean(true)
+                } else if value == "false" {
+                    FieldValue::Boolean(false)
+                } else {
+                    FieldValue::String(value.into())
+                };
+                vars.insert(name.to_string(), field);
+            }
+            "--format" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--format requires a value".to_string())?;
+                format = match raw.as_str() {
+                    "text" => PlanFormat::Text,
+                    "json" => PlanFormat::Json,
+                    other => return Err(format!("--format must be text or json, got {other}")),
+                };
+            }
+            "--cold-cache" => cold_cache = true,
+            "--suppress-writes" => suppress_writes = true,
+            "--verbose" => verbose = true,
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: repograph plan <repo> <graphql> [--limit N] [--var NAME=VALUE]... [--format text|json] [--cold-cache] [--suppress-writes] [--verbose]"
+                .into(),
+        );
+    }
+    if suppress_writes && !cold_cache {
+        // Suppressing writes against the persistent cache would silently drop fills
+        // the next query reads back, which isn't useful and can be confusing.
+        return Err(
+            "--suppress-writes only makes sense with --cold-cache; aborting before we corrupt expectations".into(),
+        );
+    }
+    let repo = PathBuf::from(positional[0]);
+    let query = positional[1];
+
+    let cache_policy = if cold_cache {
+        CachePolicy::InMemory
+    } else {
+        CachePolicy::Persistent(repo.join(".repograph/index.duckdb"))
+    };
+    let mode = if suppress_writes {
+        RecorderMode::DryRunRecord
+    } else {
+        RecorderMode::ExecuteAndRecord
+    };
+    let options = PlanOptions {
+        limit,
+        cache_policy,
+        mode,
+    };
+
+    let plan = plan_query(&repo, query, vars, options).map_err(|e| e.to_string())?;
+    let mut out = std::io::stdout().lock();
+    match format {
+        PlanFormat::Text => {
+            let text = plan.render_text(verbose);
+            match out.write_all(text.as_bytes()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        PlanFormat::Json => {
+            let json = plan.to_json_v1();
+            match writeln!(out, "{json}") {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PlanFormat {
+    Text,
+    Json,
 }
 
 fn render_row(row: &BTreeMap<Arc<str>, FieldValue>) -> String {

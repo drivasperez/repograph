@@ -108,3 +108,13 @@ Callers can now express the transitive permission-drift lint in the Trustfall sc
 See `docs/design-notes/transitive-callgraph-port.md` for the design brief that
 framed the initial pass; the follow-up parity pass closed the scope gap with
 callslice's resolver.
+
+**Query planner (2026-04):** `repograph plan <repo> <query>` executes a Trustfall
+query, drops result rows, and reports the data-source access shape — DuckDB
+reads/writes, gix tree/diff/blob walks, oxc parses — with per-source and
+per-table aggregates. The report flags N+1 reads (repeated single-key reads on
+one table) and row-by-row writes (runs of `rows == 1` inserts). Cold-cache mode
+(`--cold-cache`) opens an in-memory DuckDB so the plan reflects fresh-run cost
+without touching `.repograph/`. The wiring lives in `src/plan/`; spec §12 lists
+the commitments. This is the primary tool for diagnosing reasonable-looking
+queries that take minutes.

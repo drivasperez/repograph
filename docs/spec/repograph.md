@@ -466,3 +466,41 @@ The `receiverSyntax` field MUST preserve the surface text of any receiver expres
 
 r[callgraph.correctness.resolver-tests]
 The resolver MUST have fixture tests for, at minimum: a local-function call, an imported-function call, a `this.method` call inside a class, and an explicit unresolvable case. Tests are in `src/resolver/mod.rs::tests`.
+
+## 12. Query Planner
+
+Repograph exposes a "plan" mode that, given a Trustfall query, executes the query but discards result rows and emits a structured report of every data-source access the query caused. This is the EXPLAIN ANALYZE equivalent for the Trustfall surface; it answers "what does this query touch, and where does its time go?" without committing to a full run on a large repository, and is the primary tool for diagnosing N+1 read patterns and row-by-row writes.
+
+### 12.1 Execution Model
+
+r[plan.dry-run.execution-model]
+Plan mode MUST execute the underlying Trustfall query, not statically analyse it. Access patterns depend on intermediate fetched values (a Directory's children, a File's blob bytes), so a true zero-execution dry run is impossible. The planner's contract is "report every access the query would cause, given the current cache state" — equivalent to SQL EXPLAIN ANALYZE. Plan mode MUST drain the Trustfall row iterator (so every neighbor traversal happens) and discard the rows themselves.
+
+### 12.2 Recorder
+
+r[plan.recorder.source-agnostic]
+The planner MUST record events through a source-agnostic `AccessRecorder` trait that accepts a single `AccessOp` enum covering cache reads, cache writes, git tree walks, git diffs, git blob reads, and analyzer parses. The enum MUST be `#[non_exhaustive]` and MUST reserve room for future data sources (HTTP APIs, language servers); adding a new source MUST NOT be a breaking change to the recorder API.
+
+r[plan.recorder.mode-enum]
+The recorder mode MUST be expressed as an enum (`ExecuteAndRecord | DryRunRecord`), not a boolean, consistent with the project-wide preference. `DryRunRecord` MUST suppress cache writes while still recording them with `suppressed: true`; reads MUST always pass through because subsequent traversal depends on the data they return.
+
+### 12.3 Cold-Cache Simulation
+
+r[plan.cold-cache.in-memory]
+Plan mode MUST support a cold-cache option that opens an in-memory DuckDB cache rather than the persistent index. Running plan mode with cold-cache SHALL NOT modify any file under `.repograph/`. This is the primitive for "what would a fresh run of this query against an unindexed repo do?" Cold-cache mode MUST coexist with `ExecuteAndRecord`: writes land in the throwaway in-memory DB so subsequent reads in the same query see the just-filled rows, mirroring real first-run behaviour.
+
+### 12.4 CLI
+
+r[plan.cli.subcommand]
+The repograph CLI MUST expose a `plan` subcommand: `repograph plan <repo> <graphql> [--var NAME=VALUE]... [--limit N] [--format text|json] [--cold-cache] [--suppress-writes] [--verbose]`. Plan output MUST go to stdout; the library itself MUST NOT print, consistent with `r[observe.progress-reporting]`. The default format is text; JSON is opt-in via `--format json`. `--suppress-writes` is only valid with `--cold-cache` (suppressing writes against the persistent index would silently drop fills the next query reads back).
+
+### 12.5 Output
+
+r[plan.output.aggregates]
+The text renderer MUST produce per-source totals (Cache, Git, Analyzer, …) and per-table totals (reads, hits, misses, writes, suppressed-writes, row counts, elapsed). Per-event drill-down MUST be opt-in via `--verbose`. The aggregate report — not the raw event log — is the primary user-facing surface.
+
+r[plan.output.smell-detection]
+The renderer MUST flag at least these anti-patterns when the recorded event log evidences them: repeated single-key reads on a single table (N+1 read), runs of `rows == 1` writes on a single table (row-by-row write), and the same blob fetched from gix more than once within a query (failed memo). Threshold tuning is implementation-defined but defaults SHOULD be conservative enough to avoid false positives on small queries.
+
+r[plan.output.json-stable]
+The JSON output MUST carry a top-level `"version"` integer and MUST be valid JSON. Adding fields to events, aggregates, or smells without bumping the version is allowed; removing or renaming fields, or changing the shape of an existing `AccessOp` variant, MUST bump the version. The set of `AccessOp` tags is part of the public surface.
