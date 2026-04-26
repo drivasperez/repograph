@@ -20,6 +20,9 @@ use crate::cache::{
 };
 use crate::fill_coalesce::{FillCoordinator, FillKey};
 use crate::git::{ChangeKind, FileChange, FileMode, GitError, Repository, Revision, TreeEntry, WalkMode};
+use crate::plan::event::{AccessOp, ParseOutcomeTag};
+use crate::plan::recorder::{AccessRecorder, NoopRecorder};
+use crate::plan::recording_cache::{RecordingCacheReader, begin_batch_recording};
 
 /// Errors emitted by the model layer.
 // r[impl arch.errors.typed]
@@ -96,7 +99,9 @@ pub struct RepographModel {
     /// Concrete handle on the cache. Interior mutability lives inside `Cache`.
     cache: Arc<Cache>,
     /// Reader-only view on the same cache, trait-dispatched for forward compatibility
-    /// with alternate backends (see the Phase A DuckDB swap).
+    /// with alternate backends (see the Phase A DuckDB swap). When the model is opened
+    /// in plan mode this points at a [`RecordingCacheReader`] that wraps the underlying
+    /// cache and reports each read to the installed recorder.
     cache_reader: Arc<dyn CacheReader + Send + Sync>,
     analyzer: OxcAnalyzer,
     analyzer_id: i64,
@@ -106,10 +111,10 @@ pub struct RepographModel {
     /// Coalesces concurrent lazy fills to one executor per key.
     // r[impl cache.lazy.coalescing]
     fill_coord: FillCoordinator,
-    /// Optional observer fired whenever a blob is parsed lazily during queries. The CLI
-    /// hangs a progress bar off this; library consumers can plug in their own.
-    #[allow(clippy::type_complexity)]
-    parse_progress: Mutex<Option<Arc<dyn Fn(ParseEvent) + Send + Sync>>>,
+    /// Access recorder. Defaults to [`NoopRecorder`] so non-plan queries pay no cost;
+    /// `open_for_plan` swaps in a real recorder.
+    // r[impl plan.recorder.source-agnostic]
+    recorder: Arc<dyn AccessRecorder>,
 }
 
 impl std::fmt::Debug for RepographModel {
@@ -134,15 +139,17 @@ pub enum OpenEvent {
     CommitDagFinished { total: usize },
 }
 
-/// Events emitted by the blob-parse observer set via
-/// [`RepographModel::set_parse_progress`].
+/// Where the planner should keep its cache. An enum rather than a boolean per the
+/// project-wide preference; new policies (e.g. a copy-on-write fork of the persistent
+/// cache) can land here without breaking callers.
+// r[impl plan.cold-cache.in-memory]
 #[derive(Debug, Clone)]
-pub enum ParseEvent {
-    /// A previously-unparsed blob is about to be parsed.
-    BlobParseStarted { blob_sha: String, path: String },
-    /// The parse completed (success or failure). Callers typically don't care about the
-    /// outcome here — the cache has the truth.
-    BlobParseFinished { blob_sha: String },
+pub enum CachePolicy {
+    /// Open (or create) `.repograph/index.duckdb` at `path`. Standard non-plan opens.
+    Persistent(std::path::PathBuf),
+    /// Use `Cache::open_in_memory()` so the plan run never touches the persistent
+    /// index. The cold-cache simulation primitive.
+    InMemory,
 }
 
 impl RepographModel {
@@ -150,17 +157,42 @@ impl RepographModel {
     pub fn open(repo_path: &Path, cache_path: &Path) -> Result<Self, ModelError> {
         let repo = Repository::open(repo_path)?;
         let cache = Cache::open(cache_path)?;
-        Self::finish(repo, cache)
+        Self::finish(repo, cache, Arc::new(NoopRecorder))
     }
 
     /// Open the repo at `repo_path` with an in-memory cache — used by tests.
     pub fn open_with_memory_cache(repo_path: &Path) -> Result<Self, ModelError> {
         let repo = Repository::open(repo_path)?;
         let cache = Cache::open_in_memory()?;
-        Self::finish(repo, cache)
+        Self::finish(repo, cache, Arc::new(NoopRecorder))
     }
 
-    fn finish(repo: Repository, cache: Cache) -> Result<Self, ModelError> {
+    /// Open a model wired up for the query planner: an [`AccessRecorder`] is installed
+    /// so every cache read, cache write, gix walk, and oxc parse during the upcoming
+    /// query produces an [`AccessOp`] event.
+    ///
+    /// `cache_policy` chooses between the persistent on-disk DuckDB and a fresh
+    /// in-memory one (the cold-cache simulation).
+    // r[impl plan.dry-run.execution-model]
+    // r[impl plan.cold-cache.in-memory]
+    pub fn open_for_plan(
+        repo_path: &Path,
+        cache_policy: CachePolicy,
+        recorder: Arc<dyn AccessRecorder>,
+    ) -> Result<Self, ModelError> {
+        let repo = Repository::open(repo_path)?;
+        let cache = match cache_policy {
+            CachePolicy::Persistent(path) => Cache::open(&path)?,
+            CachePolicy::InMemory => Cache::open_in_memory()?,
+        };
+        Self::finish(repo, cache, recorder)
+    }
+
+    fn finish(
+        repo: Repository,
+        cache: Cache,
+        recorder: Arc<dyn AccessRecorder>,
+    ) -> Result<Self, ModelError> {
         let analyzer = OxcAnalyzer::new();
         let desc = analyzer.descriptor();
         let analyzer_id = cache.register_analyzer(&AnalyzerIdentity {
@@ -170,7 +202,12 @@ impl RepographModel {
             facts_format_version: FACTS_FORMAT_VERSION,
         })?;
         let cache = Arc::new(cache);
-        let cache_reader: Arc<dyn CacheReader + Send + Sync> = cache.clone();
+        let raw_reader: Arc<dyn CacheReader + Send + Sync> = cache.clone();
+        let cache_reader: Arc<dyn CacheReader + Send + Sync> = if recorder.is_noop() {
+            raw_reader
+        } else {
+            Arc::new(RecordingCacheReader::new(raw_reader, recorder.clone()))
+        };
         let model = Self {
             repo: Arc::new(repo),
             cache,
@@ -181,7 +218,7 @@ impl RepographModel {
             facts_memo: Mutex::new(BTreeMap::new()),
             blob_memo: Mutex::new(BTreeMap::new()),
             fill_coord: FillCoordinator::new(),
-            parse_progress: Mutex::new(None),
+            recorder,
         };
         // Intentionally no eager commit-DAG walk here. Every call-site that needs a
         // commit header falls through `commit_meta()`, which hydrates on demand from
@@ -190,6 +227,12 @@ impl RepographModel {
         // `open` made every HEAD-only query pay for it.
         // r[impl cache.open.lazy-commit-dag]
         Ok(model)
+    }
+
+    /// The currently-installed [`AccessRecorder`]. Always returns a recorder; the
+    /// default is [`NoopRecorder`].
+    pub fn recorder(&self) -> &Arc<dyn AccessRecorder> {
+        &self.recorder
     }
 
 
@@ -325,6 +368,7 @@ impl RepographModel {
         let err_slot: Arc<Mutex<Option<ModelError>>> = Arc::new(Mutex::new(None));
         let cache = self.cache.clone();
         let repo = self.repo.clone();
+        let recorder = self.recorder.clone();
         let sha_owned = sha.to_string();
         let parent_owned = parent_sha.map(|s| s.to_string());
         let to_bytes_owned = to_bytes.to_vec();
@@ -335,6 +379,7 @@ impl RepographModel {
                 let rev = repo
                     .revision(&sha_owned)
                     .map_err(|_| ModelError::RevisionNotFound(sha_owned.clone()))?;
+                let walk_started = std::time::Instant::now();
                 let records: Vec<FileChange> = match parent_owned {
                     None => {
                         let entries = repo.list_tree(&rev)?;
@@ -370,7 +415,18 @@ impl RepographModel {
                         repo.diff(&parent_rev, &rev, 0.5)?
                     }
                 };
-                let tx = cache.begin_batch()?;
+                if !recorder.is_noop() {
+                    recorder.record(
+                        AccessOp::GitDiff {
+                            from: from_bytes_owned.as_deref().map(hex_from_bytes),
+                            to: hex_from_bytes(&to_bytes_owned),
+                            records: records.len(),
+                        },
+                        walk_started,
+                        walk_started.elapsed(),
+                    );
+                }
+                let tx = begin_batch_recording(&cache, &recorder)?;
                 for change in &records {
                     tx.upsert_diff_record(
                         from_bytes_owned.as_deref(),
@@ -506,7 +562,7 @@ impl RepographModel {
                     sha: row.blob_sha.to_hex().to_string(),
                 });
             }
-            let tx = self.cache.begin_batch()?;
+            let tx = begin_batch_recording(&self.cache, &self.recorder)?;
             tx.set_materialization_flag(
                 &hex_to_bytes(sha),
                 MaterializationKind::BlobCoverage,
@@ -573,7 +629,7 @@ impl RepographModel {
                     sha: row.blob_sha.to_hex().to_string(),
                 });
             }
-            let tx = self.cache.begin_batch()?;
+            let tx = begin_batch_recording(&self.cache, &self.recorder)?;
             tx.set_materialization_flag(
                 &hex_to_bytes(sha),
                 MaterializationKind::BlobCoverage,
@@ -726,7 +782,22 @@ impl RepographModel {
             .parent_ids()
             .map(|p| p.detach().as_slice().to_vec())
             .collect();
-        self.cache.upsert_commit(&header, &parents)?;
+        let write_started = std::time::Instant::now();
+        if !self.recorder.mode().suppress_writes() {
+            self.cache.upsert_commit(&header, &parents)?;
+        }
+        if !self.recorder.is_noop() {
+            self.recorder.record(
+                AccessOp::CacheWrite {
+                    table: "commits",
+                    key: crate::plan::event::KeyRepr::String(hex_from_bytes(&header.sha)),
+                    rows: 1 + parents.len(),
+                    suppressed: self.recorder.mode().suppress_writes(),
+                },
+                write_started,
+                write_started.elapsed(),
+            );
+        }
         Ok(RevisionMeta {
             sha: sha.to_string(),
             author_name: header.author_name,
@@ -747,6 +818,7 @@ impl RepographModel {
         let err_slot: Arc<Mutex<Option<ModelError>>> = Arc::new(Mutex::new(None));
         let cache = self.cache.clone();
         let repo = self.repo.clone();
+        let recorder = self.recorder.clone();
         let sha_owned = sha.to_string();
         let sha_bytes_owned = sha_bytes.to_vec();
         let err_slot_for_closure = err_slot.clone();
@@ -755,7 +827,18 @@ impl RepographModel {
                 let rev = repo
                     .revision(&sha_owned)
                     .map_err(|_| ModelError::RevisionNotFound(sha_owned.clone()))?;
+                let walk_started = std::time::Instant::now();
                 let entries = repo.list_tree(&rev)?;
+                if !recorder.is_noop() {
+                    recorder.record(
+                        AccessOp::GitTreeWalk {
+                            commit: sha_owned.clone(),
+                            entries: entries.len(),
+                        },
+                        walk_started,
+                        walk_started.elapsed(),
+                    );
+                }
                 let cached: Vec<CachedTreeEntry> = entries
                     .iter()
                     .map(|e| CachedTreeEntry {
@@ -764,7 +847,7 @@ impl RepographModel {
                         mode: file_mode_to_code(e.mode),
                     })
                     .collect();
-                let tx = cache.begin_batch()?;
+                let tx = begin_batch_recording(&cache, &recorder)?;
                 tx.upsert_tree_entries_bulk(&sha_bytes_owned, &cached)?;
                 tx.set_materialization_flag(&sha_bytes_owned, MaterializationKind::Tree)?;
                 tx.commit()?;
@@ -801,7 +884,18 @@ impl RepographModel {
         if let Some(hit) = self.blob_memo.lock().unwrap().get(blob) {
             return Ok(hit.clone());
         }
+        let started = std::time::Instant::now();
         let bytes = self.repo.read_blob(blob)?;
+        if !self.recorder.is_noop() {
+            self.recorder.record(
+                AccessOp::GitBlobRead {
+                    blob: blob.to_hex().to_string(),
+                    bytes: bytes.len(),
+                },
+                started,
+                started.elapsed(),
+            );
+        }
         let arc = Arc::new(bytes);
         self.blob_memo.lock().unwrap().insert(*blob, arc.clone());
         Ok(arc)
@@ -852,6 +946,7 @@ impl RepographModel {
         let err_slot_for_closure = err_slot.clone();
         let bytes = self.blob_bytes(blob)?;
         let cache = self.cache.clone();
+        let recorder = self.recorder.clone();
         let analyzer_id = self.analyzer_id;
         let path_owned = path.to_string();
         let blob_owned = *blob;
@@ -868,32 +963,78 @@ impl RepographModel {
                     return Ok(());
                 }
                 let analyzer = OxcAnalyzer::new();
+                let parse_started = std::time::Instant::now();
                 let outcome = analyzer.analyze(&path_owned, &bytes_for_closure);
+                let parse_elapsed = parse_started.elapsed();
+                let outcome_tag = match &outcome {
+                    ParseOutcome::Ok(_) => ParseOutcomeTag::Ok,
+                    ParseOutcome::Failed { .. } => ParseOutcomeTag::Failed,
+                    ParseOutcome::NotUtf8 => ParseOutcomeTag::NotUtf8,
+                };
+                if !recorder.is_noop() {
+                    recorder.record(
+                        AccessOp::Parse {
+                            blob: blob_owned.to_hex().to_string(),
+                            path: path_owned.clone(),
+                            bytes: bytes_for_closure.len(),
+                            outcome: outcome_tag,
+                        },
+                        parse_started,
+                        parse_elapsed,
+                    );
+                }
+                let suppress = recorder.mode().suppress_writes();
+                let write_started = std::time::Instant::now();
+                let row_count: usize;
                 match outcome {
                     ParseOutcome::Ok(facts) => {
-                        cache.write_facts(
-                            blob_owned.as_slice(),
-                            analyzer_id,
-                            &facts,
-                            None,
-                        )?;
+                        row_count = 1 + count_fact_rows_local(&facts);
+                        if !suppress {
+                            cache.write_facts(
+                                blob_owned.as_slice(),
+                                analyzer_id,
+                                &facts,
+                                None,
+                            )?;
+                        }
                     }
                     ParseOutcome::Failed { diagnostics } => {
-                        cache.write_facts(
-                            blob_owned.as_slice(),
-                            analyzer_id,
-                            &Facts::default(),
-                            Some(&diagnostics),
-                        )?;
+                        row_count = 1;
+                        if !suppress {
+                            cache.write_facts(
+                                blob_owned.as_slice(),
+                                analyzer_id,
+                                &Facts::default(),
+                                Some(&diagnostics),
+                            )?;
+                        }
                     }
                     ParseOutcome::NotUtf8 => {
-                        cache.write_facts(
-                            blob_owned.as_slice(),
-                            analyzer_id,
-                            &Facts::default(),
-                            Some("source is not valid utf-8"),
-                        )?;
+                        row_count = 1;
+                        if !suppress {
+                            cache.write_facts(
+                                blob_owned.as_slice(),
+                                analyzer_id,
+                                &Facts::default(),
+                                Some("source is not valid utf-8"),
+                            )?;
+                        }
                     }
+                }
+                if !recorder.is_noop() {
+                    recorder.record(
+                        AccessOp::CacheWrite {
+                            table: "blob_analyses+facts",
+                            key: crate::plan::event::KeyRepr::Composite(vec![
+                                blob_owned.to_hex().to_string(),
+                                analyzer_id.to_string(),
+                            ]),
+                            rows: row_count,
+                            suppressed: suppress,
+                        },
+                        write_started,
+                        write_started.elapsed(),
+                    );
                 }
                 Ok(())
             })();
@@ -1133,4 +1274,20 @@ fn path_in_directory(path: &str, dir: &str) -> bool {
         return true;
     }
     path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/')
+}
+
+fn count_fact_rows_local(facts: &Facts) -> usize {
+    let class_methods: usize = facts.class_decls.iter().map(|c| c.methods.len()).sum();
+    let call_args: usize = facts.call_sites.iter().map(|c| c.args.len()).sum();
+    facts.imports.len()
+        + facts.exports.len()
+        + facts.function_decls.len()
+        + facts.arrow_functions.len()
+        + facts.class_decls.len()
+        + facts.interface_decls.len()
+        + facts.type_alias_decls.len()
+        + facts.enum_decls.len()
+        + facts.call_sites.len()
+        + class_methods
+        + call_args
 }
